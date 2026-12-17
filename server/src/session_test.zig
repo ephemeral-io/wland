@@ -1798,3 +1798,66 @@ test "session: follow a high refresh display, bound the rate and reset on viewer
     try std.testing.expectEqual(16_666_667, rig.session.period_ns);
     try std.testing.expectEqual(null, rig.session.viewer_tick_ns);
 }
+
+test "session clock: with no visible viewer it wakes at the idle period only; a viewer that shows again or attaches gets the apps' waiting frames at once" {
+    var rig: Rig = undefined;
+    try rig.start(std.testing.allocator);
+    defer rig.stop();
+    const c = try rig.connect();
+    const w = try openWindow(&rig, c);
+    try present(c, w, 0x10);
+    const frame = struct {
+        const Cb = struct { c: *Client, id: u32 };
+        fn done(x: Cb) bool {
+            return x.c.count(x.id, comptime op("wl_callback", .event, "done")) > 0;
+        }
+        fn ask(r: *Rig, cl: *Client, win: Window) !Cb {
+            const cb = cl.newId();
+            try cl.send(win.surface, comptime op("wl_surface", .request, "frame"), &.{.{ .new_id = cb }});
+            try cl.send(win.surface, comptime op("wl_surface", .request, "commit"), &.{});
+            try r.roundtrip(cl);
+            return .{ .c = cl, .id = cb };
+        }
+        fn now(r: *Rig) i64 {
+            return Io.Clock.now(.awake, r.threaded.io()).toMilliseconds();
+        }
+    };
+    // Two frames in a row with no viewer: the second asked for right after
+    // an idle tick, so it takes a whole idle period (266 ms).
+    try rig.until(try frame.ask(&rig, c, w), frame.done);
+    var t = frame.now(&rig);
+    try rig.until(try frame.ask(&rig, c, w), frame.done);
+    try std.testing.expect(frame.now(&rig) - t >= 200);
+    // A frame asked for right after an idle tick, then a viewer: at once.
+    // (The best of a few rounds: a loaded machine can hold one up, the idle
+    // period would hold up every one.)
+    var best: i64 = std.math.maxInt(i64);
+    for (0..2) |_| {
+        try rig.until(try frame.ask(&rig, c, w), frame.done);
+        const cb = try frame.ask(&rig, c, w);
+        t = frame.now(&rig);
+        const v = try rig.viewer();
+        try v.init();
+        try rig.until(cb, frame.done);
+        best = @min(best, frame.now(&rig) - t);
+        v.close();
+    }
+    try std.testing.expect(best < 130);
+    // The same for a viewer whose page was hidden.
+    const v = try rig.viewer();
+    try v.init();
+    try rig.synced(v);
+    best = std.math.maxInt(i64);
+    for (0..3) |_| {
+        try v.call(.set_suspended, &le(1));
+        // (the second waits for an idle tick, whenever the first came)
+        try rig.until(try frame.ask(&rig, c, w), frame.done);
+        try rig.until(try frame.ask(&rig, c, w), frame.done);
+        const cb = try frame.ask(&rig, c, w);
+        t = frame.now(&rig);
+        try v.call(.set_suspended, &le(0));
+        try rig.until(cb, frame.done);
+        best = @min(best, frame.now(&rig) - t);
+    }
+    try std.testing.expect(best < 130);
+}

@@ -41,7 +41,8 @@
 //! Defaults before any viewer: the core's own (scale 1, desktop
 //! core.compositor.output_width × output_height = 1280×720, not suspended).
 //! Clock: the viewer’s estimated refresh rate (default 60 Hz), about 4 Hz
-//! with no visible viewer (apps keep running, slowly — idle_tick_every).
+//! with no visible viewer (apps keep running, slowly — idle_period_ns). The
+//! timer sleeps that long too: `clock_wake` ends the wait when a viewer shows.
 //!
 //! Locking. `mutex` (the host mutex) guards the compositor and everything
 //! the steps touch; every entry point (relay send, viewer message, tick,
@@ -70,9 +71,9 @@ const relay_mod = @import("relay.zig");
 
 /// Default until this viewer has an estimate of the display period.
 const default_period_ns = 16_666_667;
-/// With no visible viewer the clock ticks every this many periods (≈ 4 Hz): frame
-/// callbacks and presentation feedback keep apps alive without a display.
-pub const idle_tick_every = 16;
+/// The clock's period with no visible viewer (≈ 4 Hz): frame callbacks and
+/// presentation feedback keep apps alive without a display.
+const idle_period_ns = 16 * default_period_ns;
 
 /// Advance from the last deadline, skipping missed periods.
 fn nextDeadline(now: i96, last: i96, period: u32) i96 {
@@ -208,6 +209,8 @@ pub const Session = struct {
     link: Link,
     stopping: std.atomic.Value(bool) = .init(false),
     clock: ?std.Thread = null,
+    /// Ends the clock's wait early: a viewer became visible, or `stopping`.
+    clock_wake: Io.Event = .unset,
     relay_thread: ?std.Thread = null,
 
     /// Heap-allocated: the compositor and threads keep its address.
@@ -267,6 +270,7 @@ pub const Session = struct {
     /// dropped) and free everything. No viewer may be attached.
     pub fn destroy(self: *Session) void {
         self.stopping.store(true, .release);
+        self.clock_wake.set(self.io);
         if (self.clock) |t| t.join();
         self.link.kick();
         if (self.relay_thread) |t| t.join();
@@ -975,25 +979,26 @@ pub const Session = struct {
     }
 
     fn clockLoop(self: *Session) void {
-        var n: u32 = 0;
         // Include scheduling latency and compositor work in each period.
         // Skip missed deadlines instead of issuing a burst of callbacks.
-        var period: u32 = default_period_ns;
-        var deadline = Io.Clock.now(.awake, self.io).toNanoseconds();
-        while (!self.stopping.load(.acquire)) {
-            const now = Io.Clock.now(.awake, self.io).toNanoseconds();
-            deadline = nextDeadline(now, deadline, period);
+        var deadline = Io.Clock.now(.awake, self.io).toNanoseconds() + default_period_ns;
+        while (true) {
             const next: Io.Clock.Timestamp = .{ .clock = .awake, .raw = .fromNanoseconds(deadline) };
-            next.wait(self.io) catch {};
-            n +%= 1;
+            // (a timeout, or a spurious wakeup: `now` tells)
+            self.clock_wake.waitTimeout(self.io, .{ .deadline = next }) catch {};
+            if (self.stopping.load(.acquire)) return;
+            const woken = self.clock_wake.isSet();
+            // reset before the state is read: a later change sets it again
+            if (woken) self.clock_wake.reset();
+            if (!woken and Io.Clock.now(.awake, self.io).toNanoseconds() < deadline) continue;
             self.mutex.lockUncancelable(self.io);
             defer self.mutex.unlock(self.io);
+            const now = Io.Clock.now(.awake, self.io).toNanoseconds();
             const visible = self.live() and !self.comp.suspended;
-            period = if (visible) self.period_ns else default_period_ns;
-            if (!visible and n % idle_tick_every != 0) continue;
-            const at = Io.Clock.now(.awake, self.io).toNanoseconds();
-            if (visible and !self.timerDue(at)) continue;
-            self.tick(at, if (visible) period else 0, null);
+            const period = if (visible) self.period_ns else idle_period_ns;
+            deadline = nextDeadline(now, if (woken) now else deadline, period);
+            if (visible and !self.timerDue(now)) continue;
+            self.tick(now, if (visible) period else 0, null);
             // tick only emits frame callbacks and presentation feedback
             // to the apps. No viewer state or surface records changed.
             self.flushRelay();
@@ -1152,8 +1157,9 @@ pub const Session = struct {
             .set_dpr => c.setScale(try a.i32_(), try a.i32_()),
             .desktop_size => c.setDesktopSize(try a.i32_(), try a.i32_()),
             .set_suspended => {
+                const was = c.suspended;
                 c.setSuspended(try a.u32_() != 0);
-                if (c.suspended) self.viewer_tick_ns = null;
+                if (c.suspended) self.viewer_tick_ns = null else if (was) self.clock_wake.set(self.io);
             },
             .pointer_enter => c.pointerEnter(try a.u32_(), try a.u32_(), try a.i32_(), try a.i32_()),
             .pointer_leave => c.pointerLeave(try a.u32_()),
@@ -1290,6 +1296,7 @@ pub const Session = struct {
         self.records.clearRetainingCapacity();
         self.locks_sent = null;
         self.replay();
+        self.clock_wake.set(self.io); // the apps' next frames now, not at the idle tick
         std.log.info("session: viewer init'ed (scene replayed)", .{});
     }
 
