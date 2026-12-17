@@ -112,33 +112,42 @@ pub fn createMemfd(name: [*:0]const u8, bytes: []const u8) !posix.fd_t {
 /// Blocking sendmsg shipping `bytes` with one SCM_RIGHTS fd attached.
 pub fn sendWithFd(sock: posix.fd_t, bytes: []const u8, fd: posix.fd_t) !void {
     var sent: usize = 0;
+    while (sent < bytes.len)
+        sent += try sendSome(sock, bytes[sent..], if (sent == 0) fd else null, false);
+}
+
+/// Zero means the socket is full. After any positive return the fd has
+/// crossed too and a caller retrying the suffix must pass null.
+pub fn sendSome(sock: posix.fd_t, bytes: []const u8, fd: ?posix.fd_t, nonblocking: bool) !usize {
+    const flags = linux.MSG.NOSIGNAL | if (nonblocking) @as(u32, linux.MSG.DONTWAIT) else 0;
+    while (true) {
+        const rc = if (fd) |file| sendRights(sock, bytes, file, flags) else linux.sendto(sock, bytes.ptr, bytes.len, flags, null, 0);
+        switch (linux.errno(rc)) {
+            .SUCCESS => return if (rc == 0) error.WriteFailed else rc,
+            .INTR => continue,
+            .AGAIN => if (nonblocking) return 0 else continue,
+            else => return error.WriteFailed,
+        }
+    }
+}
+
+fn sendRights(sock: posix.fd_t, bytes: []const u8, fd: posix.fd_t, flags: u32) usize {
     var cmsg_buf: [cmsg_hdr_space + 8]u8 align(@alignOf(linux.cmsghdr)) = @splat(0);
     const cmsg: *linux.cmsghdr = @ptrCast(&cmsg_buf);
     cmsg.* = .{ .len = cmsg_hdr_space + @sizeOf(posix.fd_t), .level = linux.SOL.SOCKET, .type = linux.SCM.RIGHTS };
     @memcpy(cmsg_buf[cmsg_hdr_space..][0..@sizeOf(posix.fd_t)], std.mem.asBytes(&fd));
 
-    while (sent < bytes.len) {
-        var iov = [1]posix.iovec_const{.{ .base = bytes.ptr + sent, .len = bytes.len - sent }};
-        var msg: linux.msghdr_const = .{
-            .name = null,
-            .namelen = 0,
-            .iov = &iov,
-            .iovlen = 1,
-            // attach the fd only to the first byte batch
-            .control = if (sent == 0) &cmsg_buf else null,
-            .controllen = if (sent == 0) cmsg_buf.len else 0,
-            .flags = 0,
-        };
-        const rc = linux.sendmsg(sock, &msg, linux.MSG.NOSIGNAL);
-        switch (linux.errno(rc)) {
-            .SUCCESS => sent += rc,
-            .INTR, .AGAIN => continue,
-            else => |e| {
-                std.log.err("sendmsg failed: {t}", .{e});
-                return error.WriteFailed;
-            },
-        }
-    }
+    var iov = [1]posix.iovec_const{.{ .base = bytes.ptr, .len = bytes.len }};
+    const msg: linux.msghdr_const = .{
+        .name = null,
+        .namelen = 0,
+        .iov = &iov,
+        .iovlen = 1,
+        .control = &cmsg_buf,
+        .controllen = cmsg_buf.len,
+        .flags = 0,
+    };
+    return linux.sendmsg(sock, &msg, flags);
 }
 
 /// A wl_shm_pool's storage: the client's fd (owned) and its size. Whether

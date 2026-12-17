@@ -99,6 +99,10 @@ export interface Link {
   send(bytes: Uint8Array<ArrayBuffer>): void;
   /** Bytes queued but not yet sent; pointer motion is held back above 256 KiB. */
   readonly bufferedAmount: number;
+  /** A pending buffer read or GPU image holds up later messages. A pull
+   *  transport can stop reading until the engine has drained the current
+   *  message. Closing the connection must still end the wait. */
+  setReadPaused?(paused: boolean): void;
   /** End for good (Engine.dispose calls it): close the connection, open no
    *  other, and call no callback from then on. Optional for a link of your
    *  own: the engine ignores its callbacks after dispose either way. */
@@ -128,6 +132,10 @@ export interface EngineOptions {
    *  dispatched when it returns, so a handler may call back into the engine.
    *  A throwing handler is reported asynchronously and does not stop dispatch. */
   onEvent(event: Event): void;
+  /** Format a log event for each Wayland request (default true).
+   *  False skips this hot path and its link traffic in supporting
+   *  session relays. Errors and diagnostics stay enabled. */
+  logRequests?: boolean;
   /** The core: a URL, the bytes, or a compiled module. Defaults to
    *  `wland.wasm` next to this module (bundlers emit it as an asset). A
    *  `file:` URL (the default in Node) is read with node:fs; others are
@@ -157,8 +165,8 @@ export interface EngineOptions {
   gpu?: GpuSource;
   /** Deliver buffer-source commits as 'rgba' (packed per damage rect, the
    *  layout BUFFER frames carry) instead of 'bgra'/'bgrx' rows: the core's
-   *  `wland_swizzle` converts them while staging (alpha forced for XRGB), so
-   *  a 2D canvas paints them with putImageData and nothing else. For a view
+   *  `wland_swizzle` converts them while staging (alpha forced for XRGB),
+   *  saving Canvas2D the channel swap. For a view
    *  that presents with 2D only (createWland sets it when its view has no
    *  WebGL). Default false: rows as the client wrote them, which a GL
    *  presenter uploads without any per-pixel CPU work. */
@@ -273,18 +281,25 @@ export type BufferHandle =
  *     before that), or read = copy those runs into `dst`. A token must stay
  *     bound to its export: once the guest releases it, view()/read() fail
  *     rather than resolving the id again.
- *   - kernel in a worker, engine on the page: the host only gets copies,
- *     asynchronously (`ShmFile.read()` resolves when the kernel next yields):
- *     open = `vm.shm.openId(id)`, readv = `Promise.all(reads.map(async (r)
- *     => r.dst.set(await file.read(r.offset, r.dst.length))))` — the calls
- *     are posted together, so the commit waits for one kernel yield, not
- *     one per span. (A worker whose kernel memory were a SharedArrayBuffer
- *     shared with the page could offer view() instead: no round trip.)
+ *   - kernel in a worker, engine on the page: open with
+ *     `vm.shm.openId(id, { guestOnly: true })`. Where `file.inPlace`,
+ *     view() can borrow a contiguous buffer with
+ *     `file.views(offset, length, { contiguousOnly: true })[0]`. Use
+ *     allocate = `size => vm.shm.createReadBuffer(size, { shared: true })`
+ *     and for scattered pages readv =
+ *     `(file, reads) => { for (const r of reads)
+ *       file.readSync(r.offset, r.dst.length, r.dst); }`.
+ *     Else issue the spans together via `file.read()` so they share a
+ *     kernel yield. Wait for every read to settle even on failure.
  * No change notification and no refresh: the engine reads at commit time, and
  * a handle's size never changes (the relay opens a new handle instead).
  */
 export interface HandleSource<T = any> {
   open(handle: BufferHandle, conn: number): T | Promise<T>;
+  /** Optional allocator for the engine's reusable staging buffer. Return
+   *  a fresh view of at least size bytes. Reads receive subarrays. A
+   *  worker may write a shared view only during the corresponding read. */
+  allocate?(size: number): Uint8Array;
   read(token: T, offset: number, dst: Uint8Array): void | Promise<void>;
   /** All spans of one COMMIT in one call; see above. */
   readv?(token: T, reads: readonly HandleRead[]): void | Promise<void>;
@@ -390,8 +405,8 @@ export interface ExternalRef {
  * - Orientation: the image's row 0 is the buffer's top row (flip a GL
  *   framebuffer's bottom-up rows, and honour `flags & 1`, y_invert, here).
  *   Size: width × height of the ref (a different size is scaled to it).
- *   Alpha: drawn as the browser treats the image (an ImageBitmap's alpha is
- *   straight to a 2D canvas); X formats must come out opaque.
+ *   Alpha: supply premultiplied ImageBitmaps (WebGL uses the bitmap's
+ *   own alpha representation). X formats must come out opaque.
  * - External buffers: the relay knows no device and waits for nothing —
  *   the client has its content complete at the embedder before it commits,
  *   or the resolver waits (a promise, which stalls the whole link). An id
@@ -605,6 +620,9 @@ export interface Engine {
    *  Default: shown. On a session link a new viewer's attach shows every
    *  window the last one hid. */
   setVisible(conn: number, surface: number, visible: boolean): void;
+  /** Ask a session relay to resend a toplevel's current image after the
+   *  viewer loses it. Passthrough and older relays do nothing. */
+  repaint(conn: number, surface: number): void;
   /** Where the toplevel's window is: the top-left of its window geometry
    *  (CommitEvent.geometry — the box ViewWindow.element is) in the output,
    *  logical px. Keep it up to date as your window manager places and moves
@@ -681,7 +699,7 @@ export interface Engine {
    *  relay sent FEATURE external_buffer — `wlandr --external-buffers` — and
    *  EngineOptions.gpu has resolveExternal): true — apps may make external
    *  buffers, their commits reach resolveExternal; false — not offered (the
-   *  relay doesn't track them, a session link, or no resolveExternal);
+   *  relay doesn't track them, or no resolveExternal);
    *  null — not known yet (no link, or none of its frames past the
    *  FEATUREs has arrived, unless its FEATURE external_buffer already
    *  said yes; by an app's first CONN_OPEN it is known). Decided again on
@@ -764,17 +782,14 @@ export interface SurfaceEvent {
 
 /** Pixel formats a commit can carry ('gpu': none — the content is
  *  CommitEvent.image, the buffer CommitEvent.gpu or CommitEvent.external):
- *  - 'rgba': canvas-ready RGBA, packed per damage rect: BUFFER frames (copy
+ *  - 'rgba': premultiplied RGBA, packed per damage rect: BUFFER frames (copy
  *    backend), or buffer-source commits with EngineOptions.rgba (swizzled by
  *    the core's `wland_swizzle`). Alpha already forced opaque for xrgb.
  *  - 'bgra' (wl_shm ARGB8888) / 'bgrx' (XRGB8888): wl_shm memory as the
  *    client wrote it, read through the buffer source: bytes B, G, R, A|X per
  *    pixel, rows `stride` bytes apart. 'bgra' alpha is premultiplied; 'bgrx'
- *    X is undefined — present it as 255. Presenters keep the copy path's
- *    alpha policy: bgrx → opaque, bgra alpha passed through unchanged (the
- *    view's GL presenter swaps channels and forces alpha in its shader; its
- *    2D presenter swizzles in JS — normally it gets 'rgba' instead, see
- *    EngineOptions.rgba). */
+ *    X is undefined — present it as 255. The GL presenter swaps channels
+ *    in the shader. Canvas2D converts to straight alpha for ImageData. */
 export type PixelFormat = 'rgba' | 'bgra' | 'bgrx' | 'gpu';
 
 /** A rectangle in a surface's local logical px. */
@@ -829,6 +844,9 @@ export interface CommitEvent {
   logicalWidth: number;
   logicalHeight: number;
   format: PixelFormat;
+  /** A packed RGBA commit converted from opaque XRGB, so a 2D presenter
+   *  can skip inspecting alpha. Absent when opacity is unknown. */
+  opaque?: true;
   /** Bytes per row of `pixels` for 'bgra'/'bgrx'; 0 for 'rgba' (packed per
    *  rect, no common stride). */
   stride: number;
@@ -1169,6 +1187,7 @@ const FRAME_HANDLE_OPEN = 0x08;
 const FRAME_COMMIT = 0x0a;
 const FRAME_FEATURE = 0x0c;
 const FEATURE_SESSION = 4;
+const FEATURE_EXTERNAL_BUFFER = 5;
 const BUFFER_HEADER = 21; // type + conn + surface + width + height + n_rects
 const NOTICE_WORDS = 14;  // wland_commit_notice's fixed words (wasm.zig)
 const EMPTY = new Uint8Array(0);
@@ -1361,7 +1380,7 @@ export async function createEngine(options: EngineOptions): Promise<Engine> {
     try { r = buffers.open(desc, conn); } catch (e) { return broken(h, handle, `open failed: ${e}`); }
     if (!thenable(r)) { h.token = r; h.ok = true; return; }
     const g = gen;
-    stall = true;
+    pause();
     r.then((token) => {
       if (g !== gen) { closeToken(token); return; } // the link closed meanwhile
       h.token = token;
@@ -1487,6 +1506,7 @@ export async function createEngine(options: EngineOptions): Promise<Engine> {
 
   ex = real = await instantiate(options.wasm ?? new URL('wland.wasm', import.meta.url), imports);
   const version = ex.wland_version();
+  const noTrace = options.logRequests === false ? 1 : 0;
 
   // FEATURE session (the link's first message): from here the compositor
   // is the relay's. The remote core stands in for the wasm's, and the
@@ -1500,12 +1520,11 @@ export async function createEngine(options: EngineOptions): Promise<Engine> {
       locks: real.wland_keyboard_locks_state(),
     });
     bridge = true; // a session relay bridges the clipboard (its core does)
-    extBuffers = false; // and never offers external buffers
+    extBuffers = false; // FEATURE external_buffer follows if the session offers it
     // (a keymap of its own: init says one follows, else the relay's core
     // goes back to the built-in)
-    run(ex.wland_init, output.scale, output.scale120, decorations, keymap ? 1 : 0);
-    // virtgpu only: the session profile has no external buffers (and a
-    // session relay reads the word as one flag)
+    run(ex.wland_init, output.scale, output.scale120, decorations, keymap ? 1 : 0, noTrace);
+    // Older session relays interpret this word as a boolean.
     run(ex.wland_set_gpu_source, gpuMask & 1);
     if (output.width > 0 && output.height > 0) run(ex.wland_desktop_size, output.width, output.height);
     if (bounds.some((v) => v > 0)) run(ex.wland_set_bounds, bounds[0], bounds[1], bounds[2], bounds[3]);
@@ -1536,7 +1555,8 @@ export async function createEngine(options: EngineOptions): Promise<Engine> {
   // BUFFER_LZ ('rgba' packed per rect) and COMMIT (read through the buffer
   // source: 'bgra'/'bgrx' strided, or 'rgba' when options.rgba).
   function commit(conn: number, surface: number, width: number, height: number, format: PixelFormat,
-    stride: number, damage: Int32Array, pixels: Uint8Array, extra?: ImageRef & { image: unknown }) {
+    stride: number, damage: Int32Array, pixels: Uint8Array,
+    extra?: (ImageRef & { image: unknown }) | { opaque: true; image?: never }) {
     // surface sizes make up the window geometry read below
     ex.wland_note_buffer_size(conn, surface, width, height);
     // the commit's WIRE frame was processed first (STREAM.md ordering), so
@@ -1632,7 +1652,7 @@ export async function createEngine(options: EngineOptions): Promise<Engine> {
   // COMMIT (0x0a): decode in the core, read the damaged bytes through the
   // buffer source (view, else readv, else read), present, ACK. Exactly one
   // ACK per notice; a notice that cannot be presented is ACKed right away.
-  let stage = new Uint8Array(0); // handle reads land here; reused across commits
+  let stage: Uint8Array = new Uint8Array(0); // reused across commits
   let asyncSource = false;       // the source has answered a read with a promise
   let wstage = 0, wstageLen = 0; // wasm region for the rgba swizzle; reused
 
@@ -1688,7 +1708,10 @@ export async function createEngine(options: EngineOptions): Promise<Engine> {
   function growStage(c: PendingCommit): boolean {
     if (stage.length >= c.size) return true;
     try {
-      stage = new Uint8Array(Math.max(c.size, Math.ceil(stage.length * 1.5)));
+      const size = Math.max(c.size, Math.ceil(stage.length * 1.5));
+      const next = buffers?.allocate?.(size) ?? new Uint8Array(size);
+      if (next.length < size) throw new Error('short staging buffer');
+      stage = next;
       return true;
     } catch {
       log(`COMMIT c${c.conn} serial ${c.serial}: no memory for ${c.size} bytes, not presented`);
@@ -1783,7 +1806,7 @@ export async function createEngine(options: EngineOptions): Promise<Engine> {
   // commit is done, false when it is waiting on another promise).
   function pendingRead(c: PendingCommit, token: unknown, r: PromiseLike<void>, more: () => boolean) {
     const g = gen;
-    stall = true;
+    pause();
     const rd = { token, close: false };
     reading.add(rd);
     // true if the token was closed meanwhile (closed now, for good)
@@ -1826,7 +1849,8 @@ export async function createEngine(options: EngineOptions): Promise<Engine> {
         damage, src.subarray(0, c.size));
     } else {
       const pixels = swizzle(c, src);
-      if (pixels) commit(conn, surface, width, height, 'rgba', 0, damage, pixels);
+      if (pixels) commit(conn, surface, width, height, 'rgba', 0, damage, pixels,
+        c.format === WL_SHM_ARGB8888 ? undefined : { opaque: true });
       else stale.add(`${conn}:${surface}`);
     }
     // the commit event's dispatch has returned: the pixels are consumed
@@ -1864,7 +1888,7 @@ export async function createEngine(options: EngineOptions): Promise<Engine> {
     }
     if (!thenable(r)) return gpuPresent(conn, surface, serial, ref, damage, r ?? null);
     const g = gen;
-    stall = true;
+    pause();
     r.then((image) => {
       // link closed: nothing to present or ACK, but the image is still the
       // embedder's to release (resolve's contract: every image is released)
@@ -1893,8 +1917,8 @@ export async function createEngine(options: EngineOptions): Promise<Engine> {
   }
 
   // options.rgba: each damage rect's rows go packed into wasm memory, then
-  // wland_swizzle converts them in place to canvas-ready RGBA (alpha forced
-  // for XRGB) — the BUFFER layout, so a 2D presenter paints it directly.
+  // wland_swizzle converts them in place to packed RGBA (alpha forced
+  // for XRGB), the BUFFER layout.
   function swizzle(c: PendingCommit, src: Uint8Array): Uint8Array | null {
     const { damage, stride } = c;
     let total = 0;
@@ -1936,9 +1960,17 @@ export async function createEngine(options: EngineOptions): Promise<Engine> {
     pump();
   }
 
+  function pause() {
+    stall = true;
+    link.setReadPaused?.(true);
+  }
+
   function resume() {
     stall = false;
     pump();
+    // Another frame of this same message may already be waiting for
+    // its own buffer. Only resume the transport once they all finished.
+    if (!stall) link.setReadPaused?.(false);
   }
 
   function pump() {
@@ -1996,6 +2028,9 @@ export async function createEngine(options: EngineOptions): Promise<Engine> {
           enterSession(sessionId(dv, off, len));
         }
         off += len;
+      } else if (t === FRAME_FEATURE && session && !linkSettled && dv.getUint32(off + 1, true) === FEATURE_EXTERNAL_BUFFER) {
+        extBuffers = !!(gpuMask & 2);
+        off += len;
       } else if ((t === FRAME_EVENT || t === FRAME_SURFACE || t === FRAME_CALL) && ex === real) {
         // session frames on a passthrough link: no core for them
         if (span >= 0) toCore(off);
@@ -2008,7 +2043,9 @@ export async function createEngine(options: EngineOptions): Promise<Engine> {
         if (t === FRAME_HANDLE_OPEN) toCore(off);
       }
       if (g !== gen) return false;
-      if (stall) { pos = off; return off >= total; }
+      // Even the final frame resumes here: once it has painted, this
+      // message may still have moved or restacked other surfaces.
+      if (stall) { pos = off; return false; }
     }
     if (span >= 0) toCore(off);
     if (g !== gen) return false;
@@ -2123,7 +2160,7 @@ export async function createEngine(options: EngineOptions): Promise<Engine> {
       // gets no linux-dmabuf, so GPU clients use wl_shm; no external one —
       // no wland_external_buffer_manager_v1
       run(ex.wland_set_gpu_source, gpuMask);
-      run(ex.wland_init, output.scale, output.scale120, decorations);
+      run(ex.wland_init, output.scale, output.scale120, decorations, 0, noTrace);
       if (output.width > 0 && output.height > 0) run(ex.wland_desktop_size, output.width, output.height);
       if (bounds.some((v) => v > 0)) run(ex.wland_set_bounds, bounds[0], bounds[1], bounds[2], bounds[3]);
       if (output.suspended) run(ex.wland_set_suspended, 1);
@@ -2208,6 +2245,7 @@ export async function createEngine(options: EngineOptions): Promise<Engine> {
     ownSelection = null;
     dragAct = 0;
     gen++;
+    if (stall) link.setReadPaused?.(false);
     stall = false;
     inbox.length = 0;
     pos = 0;
@@ -2244,6 +2282,7 @@ export async function createEngine(options: EngineOptions): Promise<Engine> {
       if (live) run(ex.wland_desktop_size, output.width, output.height);
     },
     setSuspended(suspended) {
+      if (output.suspended === !!suspended) return;
       output.suspended = !!suspended;
       if (live) run(ex.wland_set_suspended, output.suspended ? 1 : 0);
     },
@@ -2348,6 +2387,7 @@ export async function createEngine(options: EngineOptions): Promise<Engine> {
     // minimizing sends a pointer leave: after any pending motion
     setMinimized: call((conn, surface, on) => ex.wland_set_minimized(conn, surface, on ? 1 : 0), true),
     setVisible: call((conn, surface, on) => ex.wland_set_visible(conn, surface, on ? 1 : 0)),
+    repaint: call((conn, surface) => session && ex.wland_repaint(conn, surface)),
     setWindowPosition: call((conn, surface, x, y) => ex.wland_set_window_position(conn, surface, Math.round(x) || 0, Math.round(y) || 0)),
     close: call((conn, surface) => ex.wland_close(conn, surface)),
     dragMotion: call((conn, surface, time, x, y) =>

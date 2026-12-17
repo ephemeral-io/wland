@@ -45,6 +45,9 @@ interface Served {
   reader: ReadableStreamDefaultReader<Uint8Array>;
   writer: WritableStreamDefaultWriter<Uint8Array>;
   closed: boolean;
+  ended: boolean;
+  paused: boolean;
+  resume?: () => void;
   buffered: number;
 }
 
@@ -59,6 +62,9 @@ interface Served {
  *   chunks (arbitrary boundaries: a record may be split across chunks or
  *   several may share one) and calls onMessage once per record with a fresh
  *   ArrayBuffer holding exactly that record's message (no header).
+ * - setReadPaused(true): stop between records while the engine waits for
+ *   pixels. Leave the next chunks in the transport so its credit applies
+ *   to copy frames too. Writes and connection teardown still work.
  * - send(bytes): writes the record header and `bytes` as one chunk, so
  *   records never interleave; writes stay in call order.
  * - bufferedAmount: bytes passed to send() whose write has not completed.
@@ -85,6 +91,7 @@ export function createStreamLink(source: StreamSource): ClosableLink {
   function finish(c: Served, error?: string) {
     if (c.closed) return;
     c.closed = true;
+    c.resume?.();
     if (cur === c) cur = null;
     if (error !== undefined) cb.onError(String(error));
     c.reader.cancel().catch(() => {});
@@ -97,7 +104,8 @@ export function createStreamLink(source: StreamSource): ClosableLink {
   async function serve(st: ByteStream) {
     let c: Served;
     try {
-      c = { s: st, reader: st.readable.getReader(), writer: st.writable.getWriter(), closed: false, buffered: 0 };
+      c = { s: st, reader: st.readable.getReader(), writer: st.writable.getWriter(),
+        closed: false, ended: false, paused: false, buffered: 0 };
     } catch (e) { // not a usable stream (e.g. already locked)
       cb.onError(reason(e));
       cb.onClose({ takenOver: false });
@@ -106,15 +114,26 @@ export function createStreamLink(source: StreamSource): ClosableLink {
     cur = c;
     cb.onOpen();
 
+    // A held read must not keep a dead connection in front of the next
+    // viewer. Listen once per stream (a race on every frame would keep
+    // all those promises until disconnect). A vsock reset can leave bytes
+    // queued: its connection closes before reader.closed can settle.
+    const ended = () => {
+      c.ended = true;
+      if (c.paused) finish(c);
+    };
+    c.reader.closed.then(ended, (e) => finish(c, reason(e)));
+    c.writer.closed.catch((e) => finish(c, reason(e)));
+    if ('closed' in st && st.closed instanceof Promise) st.closed.then(ended, ended);
+
     // reassembly state: a partial header, or a record being filled
     const head = new Uint8Array(4);
     let headFill = 0;
     let rec: Uint8Array<ArrayBuffer> | null = null, recFill = 0;
 
-    function feed(chunk: Uint8Array) {
+    function feed(chunk: Uint8Array, off: number): number {
       const n = chunk.length;
-      let off = 0;
-      while (off < n && !c.closed) {
+      while (off < n && !c.closed && !c.paused) {
         if (rec === null) {
           let len: number;
           if (headFill === 0 && n - off >= 4) {
@@ -129,7 +148,10 @@ export function createStreamLink(source: StreamSource): ClosableLink {
             headFill = 0;
             len = (head[0] | head[1] << 8 | head[2] << 16 | head[3] << 24) >>> 0;
           }
-          if (len < 1 || len > MAX_RECORD) return finish(c, `stream link: bad record length ${len}`);
+          if (len < 1 || len > MAX_RECORD) {
+            finish(c, `stream link: bad record length ${len}`);
+            break;
+          }
           if (n - off >= len) {
             // the whole record is in this chunk: one copy, into its own buffer
             // (not chunk.slice: on a Node Buffer that is a view of its pool)
@@ -151,14 +173,22 @@ export function createStreamLink(source: StreamSource): ClosableLink {
           cb.onMessage(msg.buffer);
         }
       }
+      return off;
     }
 
     try {
-      for (;;) {
+      while (!c.closed) {
         const { value, done } = await c.reader.read();
         if (c.closed) return;
         if (done) return finish(c);
-        if (value && value.length) feed(value);
+        let off = 0;
+        while (off < value.length && !c.closed) {
+          off = feed(value, off);
+          if (c.paused && !c.closed) {
+            if (c.ended) return finish(c);
+            await new Promise<void>((resolve) => { c.resume = resolve; });
+          }
+        }
       }
     } catch (e) {
       finish(c, reason(e));
@@ -195,6 +225,14 @@ export function createStreamLink(source: StreamSource): ClosableLink {
       if (cur) finish(cur);
       if (isIterable(source) && typeof source.close === 'function') {
         try { source.close(); } catch { /* the source's own problem */ }
+      }
+    },
+    setReadPaused(paused) {
+      if (!cur) return;
+      cur.paused = paused;
+      if (!paused) {
+        cur.resume?.();
+        cur.resume = undefined;
       }
     },
     send(bytes) {

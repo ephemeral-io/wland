@@ -5,11 +5,11 @@
     SPDX-License-Identifier: MPL-2.0
   </copyright>
 
-  <interface name="wland_external_buffer_manager_v1" version="1">
+  <interface name="wland_external_buffer_manager_v1" version="2">
     <description summary="wl_buffers that name content the embedder holds">
       A wland-private global: it makes wl_buffers out of an opaque 64-bit id
-      instead of memory. No file descriptor and no pixels cross the
-      connection; the compositor's embedder (the page hosting wland) turns
+      instead of memory. No pixels cross the connection. The compositor's
+      embedder (the page hosting wland) turns
       the id into an image each time a surface commits the buffer. What an
       id means is agreed between the client and that embedder out of band
       (e.g. a renderer on the page that the client drives over its own
@@ -17,7 +17,8 @@
 
       The global is advertised only when the embedder said it resolves such
       ids, so its presence is the capability signal: a client that does not
-      find it must use another buffer type (wl_shm).
+      find it must use another buffer type (wl_shm). Only the session
+      compositor offers version 2, which adds an optional lifetime lease.
     </description>
 
     <enum name="error">
@@ -66,6 +67,25 @@
       <arg name="height" type="int"/>
       <arg name="format" type="uint" summary="DRM fourcc"/>
       <arg name="flags" type="uint" enum="flags"/>
+    </request>
+
+    <request name="retain" since="2">
+      <description summary="keep a committed buffer's external content alive">
+        After committing an external buffer and before destroying its proxy,
+        a client may transfer a dedicated lease fd that keeps the content
+        alive at the embedder. The compositor never reads or writes this
+        fd. It closes its copy when the last outstanding use ends or the
+        client disconnects, even if the buffer or manager has been destroyed.
+        A session can keep the current frame for replay across viewer changes.
+
+        The first lease in a busy period wins. For an idle, unknown or
+        non-external buffer, a duplicate or a resource limit, the fd is
+        closed immediately. The request neither creates a use nor changes
+        wl_buffer.release. Clients must still arrange rendering order and
+        use unique ids as for create_buffer.
+      </description>
+      <arg name="buffer" type="object" interface="wl_buffer"/>
+      <arg name="lease" type="fd" summary="lifetime only, never read or written"/>
     </request>
   </interface>
 </protocol>

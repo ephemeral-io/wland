@@ -21,6 +21,11 @@ wayland app ──unix socket──► relay ──link (WS | stream)──► e
   reads / the core's bytes it keeps and writes: FDMSG pipe_read and
   own_pipe, one capped writer thread).
   No rendering.
+- **Session** (`--profile session`): the same compositor runs in the
+  relay, the engine mirrors its scene. With `session-buffers` a
+  referenced front survives viewer detach. It stays busy until both
+  replaced (or unmapped) and acknowledged. A new viewer sees the same
+  serial with full damage. See [STREAM.md](../protocol/STREAM.md#profiles-passthrough-and-session).
 - **Engine (`core/` → wasm + `lib/engine.ts`)**: the real compositor —
   object model, xdg-shell, seat/input. `compositor.zig` never sees an fd or a
   pixel.
@@ -49,12 +54,13 @@ wayland app ──unix socket──► relay ──link (WS | stream)──► e
 
 ## STATUS — open items
 
-- **unkernel verification** happens in the unkernel repo, from a handoff
-  doc kept outside this repo (§6 checklist, §7 open questions). kwshm (real
-  ioctl), vsock and kwemu have never run the relay here.
+- **unkernel verification** also runs in ephemeral (see its
+  `specs/graphics.md`). Session tests on ARM64 Linux exercise kwshm over
+  vsock, Mesa virtgpu and Vulkan external buffers through viewer detach,
+  VM suspension and restore. The VM must restore its exports and renderer
+  before the new viewer reads the replay.
 - **Feature candidates** (not started; a rough value order, not a commitment):
-  surviving a link reset (snapshot restore) · minimized
-  windows' frame callbacks held over WS too (see Current limits).
+  minimized windows' frame callbacks held over WS too (see Current limits).
   Protocols foot warns about on its first unkernel run (2026-11):
   - `xdg-activation-v1` (staging; foot: urgency/focus requests, launchers
     handing focus on). FD RULE: no fd args in any request or event (v1) —
@@ -314,13 +320,10 @@ wayland app ──unix socket──► relay ──link (WS | stream)──► e
     params.create, conn close in flight, beside procfd and kwshm handles,
     copy on a relay-paced link), headless-e2e and relay-e2e with the
     `dmabuf` fixture over the test-only `--dmabuf virtgpu:@fake` (WS +
-    copy; stream + procfd beside a wl_shm client). Never run on a real
-    virtio-gpu node or with real Mesa: which formats/modifiers Mesa picks
-    there, whether RESOURCE_INFO works on its imports, and what unkernel's
-    device makes of the fence wait are the first unkernel run's to show
-    (the relay logs the first buffer of each kind and every refusal).
-  - Open: that first run (unkernel's handoff); real-GPU verification of
-    readback.
+    copy; stream + procfd beside a wl_shm client). The ephemeral tests
+    also run Mesa in Debian on unkernel's virtio-gpu node with
+    `--no-fence-wait`.
+  - Open: real-GPU verification of readback.
 - **External buffers** (unkernel's ask, 2026-11-24: guest Vulkan frames
   live only on the page as GPUTextures; the wl_shm round trip cost 9-13 ms
   a frame), done: `wland_external_buffer_manager_v1` (our own protocol,
@@ -331,7 +334,7 @@ wayland app ──unix socket──► relay ──link (WS | stream)──► e
   offered only with FEATURE 5 external_buffer AND an embedder that
   resolves (`wland_set_gpu_source` mask bit 1), bind refused otherwise —
   its presence is the client's capability signal. Relay:
-  `wlandr --external-buffers` (any `--buffers`/`--dmabuf`; not session;
+  `wlandr --external-buffers` (any `--buffers`/`--dmabuf`;
   `features:` token), buffers tracked from `create_buffer`, COMMIT kind 3
   (`ExternalRef`, 24 bytes) on the conn's serials and ACK ledger, release
   after the ACK. Lib: `GpuSource.resolveExternal(ref: ExternalRef, …)` on
@@ -350,8 +353,10 @@ wayland app ──unix socket──► relay ──link (WS | stream)──► e
   (GPUTexture blitted into a WebGPU OffscreenCanvas,
   `transferToImageBitmap`, ~0.1 ms a frame), right pixels in the browser
   view and headless, the gating as specified (older relay, no flag, weston
-  nested in the guest → wl_shm), external ⇄ wl_shm switches. Not checked
-  anywhere: pre-multiplied alpha end to end, a real GPU, a headed browser;
+  nested in the guest → wl_shm), external ⇄ wl_shm switches. The ephemeral
+  tests also run vkcube and Zed with a hardware WebGPU adapter. They
+  check the composited color and alpha of a translucent swapchain after
+  the Vulkan instance is destroyed, including after a VM restore.
   run-poc has no external mode.
 - **Embedder asks from unkernel (2026-11-21), lib side**, done:
   `HandleSource.readv` (all spans of a COMMIT in one call, one promise:
@@ -656,18 +661,19 @@ Any of them is fair game to lift.
   that link never offers linux-dmabuf (FEATURE is first on a link).
 - External buffers (`--external-buffers`): ids are not scoped by client
   (any client that binds the global can name any id; the embedder's
-  business), the relay keeps nothing alive for an id, a pending
-  `resolveExternal` promise stalls the whole link with no timeout, not on
-  session links, X11 clients never use it.
+  business). The relay can keep the optional v2 retain fd open for an id.
+  A pending `resolveExternal` promise stalls the link with no timeout. On
+  session links the flag enables the global at startup, before any
+  viewer connects. Every viewer then needs the external resolver.
+  X11 clients never use it.
 - GPU clients only with a `--dmabuf` backend: readback (copy mode; LINEAR
   ARGB/XRGB8888; no y_invert; v1/v2 binders get no formats) or virtgpu (a
   virtio-gpu node only; [AX]RGB/[AX]BGR8888, implicit or LINEAR, one
-  plane; the page needs a gpu source, `EngineOptions.gpu`, or the core
-  offers no linux-dmabuf and GPU clients render in software over wl_shm —
-  FEATURE dmabuf_kind). Both: one tranche, `get_surface_feedback` = the default
+  plane). With virtgpu the page needs a gpu source, `EngineOptions.gpu`.
+  Passthrough can withhold linux-dmabuf when it is missing (FEATURE
+  dmabuf_kind). Session mode makes the choice at startup. Both: one tranche, `get_surface_feedback` = the default
   feedback; a dmabuf the backend can't import is accepted but never shown,
-  released per commit — not a `failed` event; never run against a real
-  GPU. No explicit sync (drm-syncobj): readback waits ≤ 500 ms, virtgpu
+  released per commit — not a `failed` event. No explicit sync (drm-syncobj): readback waits ≤ 500 ms, virtgpu
   ≤ 100 ms (none with `--no-fence-wait`) for implicit fences. X11 apps need `xwayland-satellite` + Xwayland
   installed (software rendering, no maximize, fullscreen untested; see the
   satellite entry above); no in-tree Xwayland.

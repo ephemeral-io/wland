@@ -117,9 +117,14 @@ with it. New findings go in the matching section.
   forgets the buffer (pending COMMITs get buffer_id 0) and clears it from every
   surface naming it — else a commit without attach presents/releases whatever
   object reuses the id. Spec: STREAM.md "Buffer release".
-- **ACKs arrive on the link thread; buffer/handle state is app-thread-only.**
-  The link thread only queues the serial (AppLink `acks` + eventfd) and leaves
-  AppConn state alone. A release written while holding a lock the app thread
+- **Buffer/handle state is app-thread-only.** The link thread or a session
+  queues the serial (AppLink `acks` + eventfd) and leaves AppConn state
+  alone. A session may dispatch one ACK or small WIRE directly only when
+  `linkRecv` waits on an empty queue. Contention falls back to the link
+  thread. In a session all app writes are nonblocking. Unsent bytes and
+  fds queue under `write_mutex` for the app thread's POLLOUT. The eventfd
+  wakes a thread that went to sleep without POLLOUT. A release written
+  while holding a lock the app thread
   waits on deadlocks both when the app is stuck (why there is no shared
   per-conn mutex). App-thread releases are what keep them
   ahead of the engine's `delete_id` for a destroyed buffer.
@@ -128,7 +133,9 @@ with it. New findings go in the matching section.
   an export. Handle sizes never change: resize = new handle, never a refresh.
   One handle per wl_buffer, not per pool: kwshm pins every exported page (holes
   too, half-of-RAM cap, ≤ 4096 exports) and foot's scroll pool is sparse, up to
-  512 MiB.
+  512 MiB. If a session's kwshm export fails, it can copy that buffer.
+  The first copy needs the complete image because replacing the copied
+  pixels with a handle discards the old shadow.
 - **Relay-fired frame callbacks keep a 16 ms per-conn floor.** Without the
   browser round trip, loopback drains instantly and apps spin unbounded
   (~470 frames for one menu dismiss), which tripped a nautilus GMenu
@@ -299,8 +306,25 @@ with it. New findings go in the matching section.
   (an untracked buffer's commits ship nothing); the engine never hands a
   kind-3 ref to a source without `resolveExternal` (ACKed, one error).
   `Compositor.external_source` defaults to FALSE (unlike `gpu_source`):
-  the native twins and the session relay must not offer it by accident,
-  and `set_gpu_source` is a mask there too (`& 1`).
+  the session relay enables it only with an explicit `--external-buffers`
+  on `--link` and sends FEATURE external_buffer to every viewer. This choice
+  predates the first viewer and persists across reconnects.
+- **Session ACKs have two owners.** In session.zig a referenced front keeps
+  its COMMIT pending in the relay. Replacing or unmapping it retires that
+  reference. The viewer ACK (or detach) finishes the read. Only once both
+  happen may the session release the serial. A fresh viewer needs open
+  handles and full damage on every retained front before synced.
+- **Session frame clock** (CALL 42). ACK a read immediately and send one
+  display tick at the next rAF, coalescing reads. An age of zero is a
+  tick. Absence of the age changes the period only. The session timer
+  backs off after a display tick, then takes over if the viewer stops.
+  Both sources tick the same compositor under the host mutex. A commit
+  without damage can still request a frame and needs this fallback.
+- **Repainting a lost presenter** (CALL 43) reuses a front's serial. Never
+  overlap two reads of it. A pending repaint waits in `reading` for its
+  ACK. Flush the new image even on an ACK-only message. A replacement
+  before then takes full damage and retires the old read as usual. A
+  detach cancels the repaint and the next viewer gets its own replay.
 - **External buffers: nothing bounds a ref but `stream.ExternalRef`.** No
   device stands behind an id, so width/height (≤ 16384), format and flags
   are checked by the same function in the core (protocol errors), the
@@ -308,13 +332,22 @@ with it. New findings go in the matching section.
   unshown) — the engine sizes canvases and headless allocations from the
   ref. The relay's own check can't be reached in tests (the core rejects
   first); it is there for a core that isn't ours.
-- **External buffers hold nothing in the relay.** `Pending.hold.none`: no
-  fd, no GEM handle, no fence wait; ordering and the id's lifetime are the
-  client's and the embedder's (STREAM.md kind 3: an id is never reused, a
-  resolver returns null for one that is gone). Like virtgpu they need the
+- **External buffers** need no GEM handle or fence wait. Ordering and the
+  id's lifetime are the client's and the embedder's (STREAM.md kind 3:
+  an id is never reused, a resolver returns null for one that is gone).
+  Like virtgpu they need the
   conn's ACK eventfd under `--buffers copy` (`serveApp`'s `commits`) and
   drop the copy backend's shadow when shown; they are the same
   `ShownKind.resource` as virtgpu.
+- **External leases** are a Wayland v2 request only on an explicitly
+  enabled session. FEATURE 5 alone still promises v1. Always consume
+  retain's fd locally, including on an invalid request, so the next
+  create_pool cannot pick it up. Only the app thread touches it. The
+  first accepted fd in a busy period is shared by the buffer's pending
+  serials, including later commits while busy. `forgetBuffer` zeroes the
+  id on those serials, leaving their lease intact. Free it once, on the
+  last relay ACK or app teardown. A viewer ACK can precede that by hours.
+  Count descriptors, not references, against the relay-wide cap of 64.
 
 - **X11 = xwayland-satellite, launched by wlandr** (`xwayland.zig`). The
   display is claimed like an X server does (pid in `/tmp/.X<n>-lock`, written
@@ -858,6 +891,11 @@ with it. New findings go in the matching section.
   viewer sends none): a CALL after init would reach the relay after the
   replay, and the apps would be answered twice. What a viewer sets that the
   next viewer may not (bounds) is reset by the relay at init.
+- **Keyboard locks on a session link.** Input synchronizes the seat before
+  each ordinary key. Only omit a repeated CALL 16 when no possible lock
+  change intervened. Invalidate on Caps Lock and NumLock presses (every
+  press with a custom map) even before EVENT 12 arrives, and on a
+  conflicting EVENT 12. The reported state can lag the last CALL.
 - **wasm `u32` import args arrive in JS as signed `i32`.** Compare sentinels and
   conn ids with `>>> 0` (`0xffffffff` arrived as −1: the destroy path was dead
   code since day one).
@@ -1311,10 +1349,17 @@ with it. New findings go in the matching section.
   probe racing a reload hangs it. Real browsers probe once (sessionStorage)
   and need a non-software renderer name. WebKit masks it as "Apple GPU"
   everywhere (WebKitGTK on llvmpipe too): GL is picked there regardless
-  (it works, software included); Firefox's sanitized names still match. Context loss → swap in a fresh 2D
-  canvas (a GL canvas can't get a 2D context).
+  (it works, software included); Firefox's sanitized names still match.
+  Context loss → swap in a fresh 2D canvas (a GL canvas can't get a 2D
+  context), then ask a session relay to repaint the affected toplevel.
+  A static app may never damage it again. Disposing a presenter removes
+  the loss listener before intentionally losing its context.
 - **The 2D presenter accepts bgra/bgrx** (`swizzleRect`): in GL mode popups
   and subsurfaces are 2D, and after a GL context loss toplevels too.
+  Both ARGB and packed RGBA include premultiplied color. Leave those
+  channels intact in WebGL and supply premultiplied ImageBitmaps there.
+  Canvas2D ImageData needs straight color. Convert in private scratch
+  space, never in the client's buffer or the engine's RGBA view.
 - **Relative motion rides the pointer motion** (`pointerMotion(…, relative)`
   → one `wland_pointer_motion` with both parts, so the app gets motion +
   `relative_motion` in one frame). The engine's coalescing keeps the newest

@@ -68,7 +68,7 @@ test('view: a new toplevel is presented before it takes focus (focus calls the e
     });
     const canvas = view.canvas(1, 5) as any;
     assert.equal(canvas.puts.length, 1, 'the first frame was painted');
-    assert.deepEqual([...canvas.puts[0][0].data], new Array(16).fill(7));
+    assert.deepEqual([...canvas.puts[0][0].data], new Array(4).fill([255, 255, 255, 7]).flat());
     assert.deepEqual(calls, ['keyboardEnter'], 'and then the window took keyboard focus');
   } finally {
     dom.uninstall();

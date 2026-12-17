@@ -198,6 +198,7 @@ await createWland({
   link: createWsLink('wss://example.com/ws'),  // a different relay
   scale: 2,                   // pin the scale, 1.5 works too (default: follows devicePixelRatio)
   webgl: 'never',             // 'auto' | 'always' | 'never'
+  webglLimit: 6,              // optional cap on active Wland GL presenters across views
   browserFullscreen: true,    // fullscreen windows also go browser-fullscreen
   shortcuts: false,           // turn off Alt+F9/F10/F11 ({ keys, drag }: the keys and Alt+drag apart)
   clipboard: false,           // keep the Wayland clipboard inside the desktop
@@ -653,9 +654,12 @@ A link is how the engine talks to the relay.
 - `createWsLink(url)` — a WebSocket. The default.
 - `createStreamLink(source)` — any byte stream (web streams). Pass an async
   iterable of streams and the engine starts fresh on each reconnect.
+  While an image or shared buffer read is pending, the engine pauses
+  reading between records. Writes, ACKs and connection teardown continue.
 
 You can write your own: a link is just `start`, `send`, `bufferedAmount` and
-`close`. It must deliver messages asynchronously.
+`close`. It must deliver messages asynchronously. A pull transport can
+also provide `setReadPaused(paused)` to apply the same backpressure.
 
 ### Shared-memory buffers
 
@@ -827,12 +831,25 @@ createWland(el, {
 });
 ```
 
-Apps see the global only when both sides are there (the relay's flag and a
-page with `resolveExternal`), so an app that finds it can rely on its ids
-being resolved and one that doesn't uses shared memory.
-`wland.engine.externalBuffers()` tells the page which it is. It works with
-any `--buffers` and `--dmabuf` mode, not with `--profile session`. The
-size and format of a buffer are the app's claim and ids are not separated
+Passthrough advertises the global when the relay flag is set and the page
+provides `resolveExternal`. A session relay can have clients before a page
+attaches. Use `--external-buffers` there only when every viewer can resolve
+the ids. `wland.engine.externalBuffers()` reports availability to the page.
+It works with any `--buffers` and `--dmabuf` mode.
+
+With `--profile session --link SPEC --external-buffers`, the relay offers
+version 2 of the Wayland global. Passthrough and older relays with external
+buffers offer version 1. Check the registry version before binding. With
+v2 a driver tearing down a swapchain can send `retain(buffer, lease_fd)`
+after its last commit and before destroying the buffer. The relay keeps
+this dedicated fd open while the buffer is still in use, including across
+viewer reconnects, and closes it on final retirement or app disconnect.
+It never reads or writes the fd. One lease covers a buffer's entire busy
+period. A duplicate, invalid or idle request or a 65th concurrent lease
+across all clients closes only the incoming fd. This is optional and
+adds no traffic to normal presentation.
+
+The size and format of a buffer are the app's claim and ids are not separated
 by app: a page that cares checks them against what it holds and puts
 something unguessable into its ids. While a promise from either resolver
 is pending nothing else from the relay is shown, in any window: keep it
@@ -843,6 +860,31 @@ returns `transferToImageBitmap()`: in headless Chrome without
 `--use-angle=swiftshader` that call destroys the `GPUDevice` (seen by
 unkernel, 2026-11). Probe for it once and leave `resolveExternal` out
 when it fails, so apps are not offered buffers the page can't show.
+
+### Reconnecting to shared and GPU buffers
+
+A relay listing `session-buffers` in `wlandr --version` can run
+`--profile session --link … --buffers kwshm` (or `procfd`) together with
+`--dmabuf virtgpu` and `--external-buffers`. Provide matching handle and
+GPU sources on **every** viewer. These choices persist for the life of the
+session. The compositor keeps one front buffer per surface busy so a new
+viewer can resolve the whole image even if the app has stopped drawing.
+Apps that reuse buffers should double-buffer. For VM snapshots the embedder
+also needs to preserve the shared exports and GPU resources with their ids.
+If a kwshm export fails (for example, for a file outside tmpfs), the
+session tries to copy that buffer. Other buffers still use shared memory.
+
+Each app has its own output queue when its socket fills. A client
+that exceeds 1 MiB or 16 file descriptors in that queue is disconnected
+so other clients still get their releases and frame callbacks. A viewer
+that falls more than 4096 acknowledgements behind the current surface
+buffers is detached. Reconnecting replays the latest buffers.
+The first requestAnimationFrame after one or more shared buffer reads
+paces the guest's frame callbacks. A local timer covers gaps, copy-only
+sessions and headless viewers. Set `logRequests: false` on `createWland` or `createEngine`
+to skip formatting and sending each Wayland request as a log event.
+Errors and other diagnostics stay available.
+See [the session protocol](protocol/STREAM.md#profiles-passthrough-and-session).
 
 ### X11 apps on HiDPI (`--lodpi`)
 
@@ -899,7 +941,7 @@ satellite exits.
 
 ```
 wlandr 0.1.0
-features: http link:fd link:unix link:vsock buffers:copy buffers:procfd buffers:kwshm dmabuf:readback dmabuf:virtgpu no-fence-wait selection_cache xwayland link-on-demand profile:session external-buffers lodpi xwayland-display
+features: http link:fd link:unix link:vsock buffers:copy buffers:procfd buffers:kwshm dmabuf:readback dmabuf:virtgpu no-fence-wait selection_cache xwayland link-on-demand profile:session session-buffers external-buffers lodpi xwayland-display
 ```
 
 The first is the package version the binary was built from. The second

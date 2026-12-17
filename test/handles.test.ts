@@ -211,6 +211,8 @@ test('rgba option: the core swizzles packed RGBA per rect (bgrx alpha forced, bg
     shmCommit(conn, SURF, 2, ref(5, { format: SHM.ARGB8888 }), [[1, 3, 1, 1]]));
   const [a, b] = events.filter((e) => e.type === 'commit');
   assert.equal(a.format, 'rgba');
+  assert.equal(a.opaque, true);
+  assert.equal(b.opaque, undefined);
   assert.equal(a.stride, 0);
   const expect = (rects: number[][], opaque: boolean) => {
     const out: number[] = [];
@@ -480,11 +482,19 @@ test('readv: all spans of a COMMIT in one call (sync or one promise), read() nev
   const mem = pixelBytes(STRIDE * 300);
   for (const async of [false, true]) {
     const calls: any[] = [];
+    let allocations = 0;
+    let stage: Uint8Array;
     const waiting: (() => void)[] = [];
     const source: HandleSource<{ id: number }> = {
       open: (h) => ({ id: (h as { id: number }).id }),
+      allocate(size) {
+        allocations++;
+        const buffer = async ? new SharedArrayBuffer(size + 4) : new ArrayBuffer(size + 4);
+        return stage = new Uint8Array(buffer, 4, size);
+      },
       read() { throw new Error('read() called beside readv()'); },
       readv(token, reads) {
+        for (const r of reads) assert.equal(r.dst.buffer, stage.buffer);
         calls.push(reads.map((r) => [r.offset, r.dst.length]));
         const copy = () => { for (const r of reads) r.dst.set(mem.subarray(r.offset, r.offset + r.dst.length)); };
         if (!async) return copy();
@@ -512,11 +522,32 @@ test('readv: all spans of a COMMIT in one call (sync or one promise), read() nev
     }
     // the far rect is NOT merged into one span over everything (async or not)
     assert.deepEqual(calls, [SPREAD_SPANS, [[0, 4]]]);
+    assert.equal(allocations, 1);
     const commits = events.filter((e) => e.type === 'commit');
     assert.equal(commits.length, 2);
     assertSpread(commits[0], mem);
     assert.deepEqual(acks(link), [[conn, 1], [conn, 2]], `async ${async}`);
   }
+});
+
+test('short or failed staging allocation skips and ACKs only the affected commits', async () => {
+  const mem = pixelBytes(STRIDE * H);
+  let attempts = 0;
+  const source: HandleSource<number> = {
+    open: () => 7,
+    allocate(size) {
+      if (++attempts === 1) throw new RangeError('no memory');
+      return new Uint8Array(attempts === 2 ? size - 1 : size);
+    },
+    read(_, offset, dst) { dst.set(mem.subarray(offset, offset + dst.length)); },
+    close() {},
+  };
+  const { events, link, deliver, commitWire, conn } = await setup({ source });
+  deliver(handleOpen(conn, 5, HANDLE.KWSHM, kwshmBytes(77, mem.length)));
+  for (let i = 1; i <= 3; i++) deliver(commitWire(), shmCommit(conn, SURF, i, ref(5), [[0, 0, 1, 1]]));
+  assert.equal(attempts, 3);
+  assert.deepEqual(acks(link), [[conn, 1], [conn, 2], [conn, 3]]);
+  assert.equal(events.filter((e) => e.type === 'commit').length, 1);
 });
 
 test('readv: a throw or a rejection skips the commit (ACKed), a close waits for the pending call', async () => {

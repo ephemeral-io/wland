@@ -104,7 +104,7 @@ pub const globals = [_]Global{
 pub const dmabuf_global: Global = .{ .name = 14, .interface = "zwp_linux_dmabuf_v1", .version = 4 };
 
 /// wland-private: wl_buffers named by an opaque u64 the embedder resolves
-/// at each commit (no fd, no pixels: FD RULE holds trivially). Advertised
+/// at each commit. Only the native session handles v2's retain fd. Advertised
 /// only on a link whose relay sent FEATURE external_buffer AND whose
 /// embedder resolves such ids (`external_source`): `externalOffered`.
 pub const external_global: Global = .{ .name = 18, .interface = "wland_external_buffer_manager_v1", .version = 1 };
@@ -1221,6 +1221,8 @@ pub const Compositor = struct {
     ctx: ?*anyopaque,
     send_fn: SendFn,
     log_fn: LogFn,
+    /// The per-request trace is optional. Keep diagnostics on either way.
+    log_requests: bool = true,
     fdmsg_fn: ?FdMsgFn = null,
     /// Announce a server-allocated object's type to the transport (M13 primary
     /// offers). Null in tests that don't exercise the primary receive path.
@@ -1404,6 +1406,9 @@ pub const Compositor = struct {
     /// The relay tracks external buffers (FEATURE external_buffer, first
     /// on the link). With `external_source`: `externalOffered`.
     external_relay: bool = false,
+    /// Only the native session host intercepts v2's retain fd. A remote
+    /// relay's external_buffer FEATURE promises create_buffer (v1) only.
+    external_retain: bool = false,
     /// The seat's locked modifiers (wl_keyboard.modifiers `locked`): Caps
     /// Lock (mod_lock) and NumLock (mod_num), one keyboard for every client.
     /// NumLock starts on (a PC's usual state; keypad keys type digits), the
@@ -1531,6 +1536,12 @@ pub const Compositor = struct {
     /// arrive in either order (both come before any conn on a link).
     pub fn externalOffered(self: *const Compositor) bool {
         return self.external_relay and self.external_source;
+    }
+
+    fn externalGlobal(self: *const Compositor) Global {
+        var g = external_global;
+        if (self.external_retain) g.version = 2;
+        return g;
     }
 
     fn destroyConn(self: *Compositor, conn: *Conn) void {
@@ -1927,8 +1938,10 @@ pub const Compositor = struct {
             return;
         };
 
-        var log_buf: [512]u8 = undefined;
-        self.log_fn(self.ctx, formatMessage(&log_buf, conn_id, iface, header.object_id, msg, args));
+        if (self.log_requests) {
+            var log_buf: [512]u8 = undefined;
+            self.log_fn(self.ctx, formatMessage(&log_buf, conn_id, iface, header.object_id, msg, args));
+        }
 
         try conn.objects.trackNewIds(self.gpa, msg, args, entry.version);
 
@@ -1951,9 +1964,10 @@ pub const Compositor = struct {
                 self.sendError(conn_id, header.object_id, display_err_invalid_object, "zwp_linux_dmabuf_v1 is not advertised");
                 return;
             }
-            if (std.mem.eql(u8, bound.interface, external_global.interface) and !self.externalOffered()) {
-                // the relay would not name its buffers, or nothing on the page resolves them
-                self.sendError(conn_id, header.object_id, display_err_invalid_object, "wland_external_buffer_manager_v1 is not advertised");
+            if (std.mem.eql(u8, bound.interface, external_global.interface) and
+                (!self.externalOffered() or bound.version == 0 or bound.version > self.externalGlobal().version))
+            {
+                self.sendError(conn_id, header.object_id, display_err_invalid_object, "wland_external_buffer_manager_v1 version not advertised");
                 return;
             }
             self.onBind(conn_id, conn, bound.interface, bound.version, bound.id);
@@ -2615,6 +2629,14 @@ pub const Compositor = struct {
                 if (conn.cursor_surface == header.object_id) {
                     conn.cursor_surface = 0;
                     self.emitCursorSurface(conn_id, conn);
+                }
+            } else if (std.mem.eql(u8, iface.name, "wl_buffer")) {
+                // Match relay.forgetBuffer: a destroyed pending attachment
+                // latches as attach(NULL). Committed content stays in use
+                // until the surface actually commits a replacement.
+                var it = conn.surfaces.valueIterator();
+                while (it.next()) |surface| {
+                    if (surface.pending_attach == header.object_id) surface.pending_attach = 0;
                 }
             } else if (std.mem.eql(u8, iface.name, "wl_region")) {
                 _ = conn.regions.remove(header.object_id);
@@ -3866,7 +3888,7 @@ pub const Compositor = struct {
     fn sendGlobals(self: *Compositor, conn_id: u32, registry_id: u32) void {
         for (globals) |g| self.sendGlobal(conn_id, registry_id, g);
         if (self.dmabuf != null) self.sendGlobal(conn_id, registry_id, dmabuf_global);
-        if (self.externalOffered()) self.sendGlobal(conn_id, registry_id, external_global);
+        if (self.externalOffered()) self.sendGlobal(conn_id, registry_id, self.externalGlobal());
     }
 
     fn sendGlobal(self: *Compositor, conn_id: u32, registry_id: u32, g: Global) void {
@@ -11675,7 +11697,7 @@ const ExtTest = struct {
             const args = try wire.decodeArgs(ev.bytes[wire.header_size..ev.len], &.{ .uint, .string, .uint }, &vals);
             if (std.mem.eql(u8, args[1].string.?, external_global.interface)) {
                 try std.testing.expectEqual(external_global.name, args[0].uint);
-                try std.testing.expectEqual(@as(u32, 1), args[2].uint);
+                try std.testing.expectEqual(@as(u32, if (comp.external_retain) 2 else 1), args[2].uint);
                 found = true;
             }
         }
@@ -11685,8 +11707,12 @@ const ExtTest = struct {
 
     /// Bind the manager as id 3 (registry 2).
     fn bind(comp: *Compositor) !void {
+        try bindVersion(comp, 1);
+    }
+
+    fn bindVersion(comp: *Compositor, version: u32) !void {
         var buf: [128]u8 = undefined;
-        try comp.onWire(1, wire.encodeMessage(&buf, 2, 0, &.{ .{ .uint = external_global.name }, .{ .new_id_dynamic = .{ .interface = external_global.interface, .version = 1, .id = 3 } } }));
+        try comp.onWire(1, wire.encodeMessage(&buf, 2, 0, &.{ .{ .uint = external_global.name }, .{ .new_id_dynamic = .{ .interface = external_global.interface, .version = version, .id = 3 } } }));
     }
 
     fn create(comp: *Compositor, buffer: u32, id: u64, w: i32, h: i32, format: u32, flags: u32) !void {
@@ -11751,6 +11777,23 @@ test "external buffers: the global needs FEATURE external_buffer AND an embedder
     }
 }
 
+test "external buffers: only a host that handles leases offers and accepts version 2" {
+    try std.testing.expectEqual(2, ExtTest.mgr.requestIndex("retain").?);
+    for ([_]bool{ false, true }) |retain| {
+        var sink: TestSink = undefined;
+        var comp = testSetup(&sink);
+        defer comp.deinit();
+        defer sink.events.deinit(sink.gpa);
+        comp.external_source = true;
+        comp.external_retain = retain;
+        comp.applyFeature(@intFromEnum(stream.FeatureKind.external_buffer), &.{});
+        try comp.connOpen(1);
+        try std.testing.expect(try ExtTest.advertised(&comp, &sink));
+        try ExtTest.bindVersion(&comp, 2);
+        try std.testing.expectEqual(@as(?u32, if (retain) null else display_err_invalid_object), lastErrorCode(&sink));
+    }
+}
+
 test "external buffers: create_buffer makes the client's wl_buffer; attach, commit and destroy need nothing more; the manager's destroy leaves its buffers" {
     var sink: TestSink = undefined;
     var comp = testSetup(&sink);
@@ -11788,8 +11831,15 @@ test "external buffers: create_buffer makes the client's wl_buffer; attach, comm
     try std.testing.expect(conn.objects.get(10) == null);
     try std.testing.expectEqual(@as(usize, 1), sink.events.items.len);
     try std.testing.expectEqual(@as(u16, comptime protocol.find("wl_display").?.eventIndex("delete_id").?), sink.events.items[0].opcode);
-    try comp.onWire(1, wire.encodeMessage(&buf, 6, ExtTest.attach_op, &.{ .{ .object = 0 }, .{ .int = 0 }, .{ .int = 0 } }));
     try comp.onWire(1, wire.encodeMessage(&buf, 6, ExtTest.commit_op, &.{}));
+    try std.testing.expect(comp.surfaceHasContent(1, 6));
+
+    // Destroy before commit instead: latch a NULL attach at commit.
+    try comp.onWire(1, wire.encodeMessage(&buf, 6, ExtTest.attach_op, &.{ .{ .object = 11 }, .{ .int = 0 }, .{ .int = 0 } }));
+    try comp.onWire(1, wire.encodeMessage(&buf, 11, ExtTest.buf_destroy_op, &.{}));
+    try std.testing.expect(comp.surfaceHasContent(1, 6));
+    try comp.onWire(1, wire.encodeMessage(&buf, 6, ExtTest.commit_op, &.{}));
+    try std.testing.expect(!comp.surfaceHasContent(1, 6));
     try std.testing.expectEqual(@as(?u32, null), lastErrorCode(&sink));
 }
 

@@ -10,16 +10,18 @@ const tick = () => new Promise((r) => setTimeout(r, 0));
 // a fake ByteStream: chunks we push become the readable; writes are recorded
 function fakeStream() {
   let ctl!: ReadableStreamDefaultController<Uint8Array>;
+  let sink!: WritableStreamDefaultController;
   const written: Uint8Array[] = [];
   const s = {
     closes: 0,
     written,
     readable: new ReadableStream<Uint8Array>({ start(c) { ctl = c; } }),
-    writable: new WritableStream<Uint8Array>({ write(chunk) { written.push(chunk); } }),
+    writable: new WritableStream<Uint8Array>({ start(c) { sink = c; }, write(chunk) { written.push(chunk); } }),
     close() { s.closes++; },
     push(bytes: Uint8Array) { ctl.enqueue(bytes); },
     end() { ctl.close(); },
     fail(e: unknown) { ctl.error(e); },
+    failWriter(e: unknown) { sink.error(e); },
   };
   return s;
 }
@@ -123,6 +125,36 @@ test('end of stream → onClose once (no error); a stream error → onError, onC
   assert.equal(c.got.open, 0);
   assert.match(c.got.errors[0], /no such port/);
   assert.equal(c.got.closes.length, 1);
+});
+
+test('a paused reader wakes for EOF, either transport error, or a silent local close', async () => {
+  for (const how of ['end', 'fail', 'failWriter', 'close'] as const) {
+    const a = fakeStream(), b = fakeStream();
+    async function* streams() { yield a; yield b; }
+    const link = createStreamLink(streams());
+    const events: string[] = [];
+    link.start({
+      onOpen() { events.push('open'); },
+      onMessage() { events.push('message'); link.setReadPaused!(true); },
+      onError(e) { events.push(e); },
+      onClose() { events.push('close'); },
+    });
+    await tick();
+    const one = record(Uint8Array.of(1));
+    a.push(Uint8Array.of(...one, ...one));
+    await tick();
+    assert.deepEqual(events, ['open', 'message']);
+    if (how === 'close') link.close();
+    else if (how === 'end') a.end();
+    else a[how](new Error(how));
+    await tick();
+    const error = how === 'fail' || how === 'failWriter' ? [how] : [];
+    const after = how === 'close' ? [] : [...error, 'close', 'open'];
+    assert.deepEqual(events, ['open', 'message', ...after], how);
+    assert.equal(a.closes, 1);
+    link.close();
+    assert.equal(b.closes, 1);
+  }
 });
 
 test('Buffer chunks (a Uint8Array whose slice is a view of a shared pool) still give exact messages', async () => {

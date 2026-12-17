@@ -6,10 +6,12 @@
 import { test, mock } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
-import { createEngine, type Engine, type Event, type GpuSource, type Link, type LinkCallbacks } from '../lib/engine.ts';
+import { createEngine, createStreamLink, type Engine, type Event, type GpuSource, type Link, type LinkCallbacks } from '../lib/engine.ts';
+import { createWland } from '../lib/client.ts';
 import { installFakeDom } from './fake-dom.ts';
 import { createView } from '../lib/view.ts';
 import { createInput } from '../lib/input.ts';
+import { layoutKeymap } from '../lib/keymaps.ts';
 import { createWindowManager } from '../lib/wm.ts';
 import { reconnecting } from '../lib/link-ws.ts';
 
@@ -84,12 +86,12 @@ function taker(link: ScriptedLink) {
   return () => framesOf(link.sent.splice(0)).map(hex);
 }
 
-async function setup(prepare?: (engine: Engine) => void, decorations?: 'client' | 'server', gpu?: GpuSource) {
+async function setup(prepare?: (engine: Engine) => void, decorations?: 'client' | 'server', gpu?: GpuSource, logRequests?: boolean) {
   const link = scriptedLink();
   const events: any[] = [];
   let engine!: Engine;
   engine = await createEngine({
-    wasm, link, decorations, gpu,
+    wasm, link, decorations, gpu, logRequests,
     onEvent: (ev: Event) => {
       // pixels are a view valid during dispatch only; session() as seen then
       events.push(ev.type === 'commit' ? { ...ev, pixels: ev.pixels.slice() } : ev.type === 'disconnect' ? { ...ev, session: engine.session() } : ev);
@@ -124,7 +126,169 @@ test('FEATURE session: init goes out first, then the attach calls; session() has
   assert.equal(engine.selectionBridged(), true);
 });
 
-test('a session link offers no external buffers: set_gpu_source carries the virtgpu bit only, externalBuffers() is false', async () => {
+test('session: logRequests false opts out of request tracing on init', async () => {
+  const { link, engine, take } = await setup(undefined, 'server', undefined, false);
+  link.cb!.onMessage(msg(feature(4, u64(SID))));
+  assert.equal(take()[0], hex(call(1, i32(1, 120), u32(1, 0, 1))));
+  engine.dispose();
+});
+
+function glDom() {
+  const dom = installFakeDom();
+  const gl = new Proxy({ isContextLost: () => false, getExtension: () => null }, {
+    get: (target, prop) => Reflect.get(target, prop) ?? (() => true),
+  });
+  const create = dom.document.createElement.bind(dom.document);
+  dom.document.createElement = (tag: string) => {
+    const el = create(tag);
+    if (tag === 'canvas') {
+      const get = el.getContext.bind(el);
+      el.getContext = (kind: string) => kind === '2d' ? get(kind) : gl;
+    }
+    return el;
+  };
+  return dom;
+}
+
+test('session: GL presenters share a limit across viewers and return their slot on teardown', async () => {
+  const dom = glDom();
+  const image = Object.assign(document.createElement('canvas'), { width: 4, height: 2 });
+  const make = async () => {
+    const link = scriptedLink();
+    const wl = await createWland({
+      container: dom.container(), wasm, link, webgl: 'always', webglLimit: 1, autoFocus: false,
+      gpu: { resolveExternal: () => image },
+    });
+    link.cb!.onOpen();
+    link.cb!.onMessage(msg(feature(4, u64(SID)), feature(5), event(13)));
+    const show = (c: number) => {
+      const commit = cat(u8(10), u32(c, 7, 13, 1, 3, 24), u64(SID), u32(4, 2, 0x34325258, 0), i32(0, 0, 4, 2));
+      link.cb!.onMessage(msg(connOpen(c), surface(c, 7, { role: 1, root: 7 }), commit));
+    };
+    return { wl, show, hide: (c: number) => link.cb!.onMessage(msg(connClose(c))) };
+  };
+  try {
+    const a = await make(), b = await make();
+    try {
+      a.show(1);
+      b.show(1);
+      assert.equal(a.wl.view.stats.webgl, 1);
+      assert.equal(b.wl.view.stats.canvas2d, 1);
+      assert.equal((b.wl.view.canvas(1, 7) as any).draws.length, 2);
+      a.hide(1);
+      b.show(2);
+      assert.equal(b.wl.view.stats.webgl, 1);
+      (b.wl.view.canvas(2, 7) as any).dispatch('webglcontextlost');
+      a.show(2);
+      assert.equal(a.wl.view.stats.webgl, 2);
+      a.show(3);
+      assert.equal(a.wl.view.stats.canvas2d, 1);
+    } finally {
+      a.wl.dispose();
+      b.wl.dispose();
+    }
+  } finally {
+    dom.uninstall();
+  }
+});
+
+test('session: losing a live GL presenter requests only that window and repaints its replacement canvas', async () => {
+  const dom = glDom();
+  const link = scriptedLink(), take = taker(link);
+  const image = Object.assign(document.createElement('canvas'), { width: 4, height: 2 });
+  let released = 0;
+  try {
+    const wl = await createWland({
+      container: dom.container(), wasm, link, webgl: 'always', autoFocus: false,
+      gpu: { resolveExternal: () => image, release: () => { released++; } },
+    });
+    try {
+      link.cb!.onOpen();
+      wl.engine.repaint(1, 7);
+      assert.deepEqual(take(), [], 'passthrough has no retained session image');
+      const commit = cat(u8(10), u32(1, 7, 13, 1, 3, 24), u64(SID), u32(4, 2, 0x34325258, 0), i32(0, 0, 4, 2));
+      link.cb!.onMessage(msg(feature(4, u64(SID)), feature(5), connOpen(1),
+        surface(1, 7, { role: 1, root: 7 }), commit, event(13)));
+      take();
+      assert.equal(released, 1);
+      const old = wl.view.canvas(1, 7) as any;
+      old.dispatch('webglcontextlost');
+      old.dispatch('webglcontextlost');
+      const fresh = wl.view.canvas(1, 7) as any;
+      assert.notEqual(fresh, old);
+      assert.deepEqual(take(), [hex(call(43, u32(1, 7)))]);
+      link.cb!.onMessage(msg(commit)); // the retained serial is read and ACKed again
+      assert.deepEqual(fresh.draws, [['clear', 0, 0, 4, 2], ['draw', image, 0, 0, 4, 2, 0, 0, 4, 2]]);
+      assert.equal(released, 2);
+      assert.deepEqual(take(), [hex(cat(u8(11), u32(1, 13)))]);
+    } finally {
+      wl.dispose();
+    }
+  } finally {
+    dom.uninstall();
+  }
+});
+
+test('session: a visible child driving a hidden opener only sends visibility transitions', async () => {
+  const { link, engine, take } = await setup();
+  link.cb!.onMessage(msg(feature(4, u64(SID))));
+  take();
+  engine.setSuspended(false);
+  engine.setSuspended(true);
+  engine.setSuspended(true);
+  for (let i = 0; i < 60; i++) {
+    engine.setSuspended(false);
+    engine.tick(i * 16, 1000 / 60);
+  }
+  assert.deepEqual(take(), [call(5, u32(1)), call(5, u32(0))].map(hex));
+  engine.dispose();
+});
+
+test('session: ordinary keys omit redundant lock syncs, presses that may toggle a lock invalidate them', async () => {
+  const { link, engine, take } = await setup();
+  link.cb!.onMessage(msg(feature(4, u64(SID)), connOpen(7), event(13)));
+  take();
+  const sync = () => engine.keyboardLocks(false, true);
+  const lock = call(16, u32(2));
+  sync();
+  engine.key(7, 100, 30, true);
+  sync();
+  engine.key(7, 101, 30, false);
+  sync();
+  assert.deepEqual(take(), [lock, call(15, u32(7, 100, 30, 1)), call(15, u32(7, 101, 30, 0))].map(hex));
+  for (const code of [58, 69]) {
+    engine.key(7, 102, code, true);
+    sync(); // even before the relay's lock reply arrives
+    assert.deepEqual(take(), [call(15, u32(7, 102, code, 1)), lock].map(hex));
+  }
+  link.cb!.onMessage(msg(event(12, u32(0))));
+  sync();
+  engine.keyboardLocks(true, true);
+  assert.deepEqual(take(), [lock, call(16, u32(3))].map(hex));
+  engine.setKeymap(layoutKeymap('de'));
+  sync();
+  take();
+  engine.key(7, 103, 30, true);
+  sync();
+  assert.deepEqual(take(), [call(15, u32(7, 103, 30, 1)), lock].map(hex));
+  engine.dispose();
+});
+
+test('session: without COMMITs only a change in display period crosses the link', async () => {
+  const { link, engine, take } = await setup();
+  link.cb!.onMessage(msg(feature(4, u64(SID))));
+  take();
+  engine.tick(0, 0);
+  engine.tick(16, 16.7);
+  engine.tick(24, 1000 / 120);
+  engine.tick(32, 8.3);
+  engine.tick(48, 250);
+  engine.tick(64, 1000 / 60);
+  assert.deepEqual(take(), [call(42, u32(8_333_333)), call(42, u32(16_666_667))].map(hex));
+  engine.dispose();
+});
+
+test('legacy session link: only the virtgpu bit, no external buffer feature after the session greeting', async () => {
   for (const [gpu, bit] of [
     [{ resolveExternal: () => null }, 0],
     [{ resolve: () => null, resolveExternal: () => null }, 1],
@@ -136,6 +300,169 @@ test('a session link offers no external buffers: set_gpu_source carries the virt
     assert.equal(engine.externalBuffers(), false);
     engine.dispose();
   }
+});
+
+// No stream prefetch: every pull returns credit to the guest, as on vsock.
+function sessionStream() {
+  let input!: ReadableStreamDefaultController<Uint8Array>, pulls = 0;
+  const acks: number[] = [];
+  const closed = Promise.withResolvers<void>();
+  return {
+    readable: new ReadableStream<Uint8Array>({
+      start(c) { input = c; },
+      pull() { pulls++; },
+    }, { highWaterMark: 0 }),
+    writable: new WritableStream<Uint8Array>({
+      write(chunk) {
+        if (chunk[4] === 0x0b) acks.push(new DataView(chunk.buffer, chunk.byteOffset).getUint32(9, true));
+      },
+    }),
+    closed: closed.promise, reset: closed.resolve,
+    push: (chunk: Uint8Array) => input.enqueue(chunk),
+    get pulls() { return pulls; }, acks,
+  };
+}
+
+const turn = () => new Promise<void>((resolve) => setImmediate(resolve));
+const external = cat(u8(10), u32(1, 7, 13, 1, 3, 24), u64(SID), u32(4, 2, 0x34325258, 0), i32(0, 0, 4, 2));
+const greeting = cat(feature(4, u64(SID)), feature(5), connOpen(1), surface(1, 7, { role: 1, root: 7 }));
+
+test('session: GPU, handle open and SHM read hold stream credit through the whole record, including coalesced copies', async () => {
+  const stream = sessionStream();
+  const image = Promise.withResolvers<string>(), opened = Promise.withResolvers<string>(), read = Promise.withResolvers<void>();
+  const seen: string[] = [];
+  const engine = await createEngine({
+    wasm, link: createStreamLink(stream),
+    gpu: { resolveExternal: () => image.promise, release: () => seen.push('released') },
+    buffers: {
+      open() { seen.push('open handle'); return opened.promise; },
+      read() { seen.push('read'); return read.promise; },
+      close() { seen.push('close handle'); },
+    },
+    onEvent(ev) { if (ev.type === 'commit') seen.push(ev.format); },
+  });
+  engine.start();
+  try {
+    await turn();
+    const open = cat(u8(8), u32(1, 5, 1, 12, 22), u64(16n));
+    const shm = cat(u8(10), u32(1, 7, 14, 1, 1, 24), u32(5, 0, 2, 2, 8, 0), i32(0, 0, 2, 2));
+    const first = cat(greeting, external, open, shm);
+    const copy = bytes(buffer(1, 7, 2, 2, 0x55));
+    stream.push(cat(bytes(first), copy, copy.subarray(0, 3)));
+    await turn();
+    assert.equal(engine.stats.bytesIn, first.length);
+    assert.deepEqual(seen, []);
+    assert.equal(stream.pulls, 1);
+    image.resolve('image');
+    await turn();
+    assert.deepEqual(seen, ['gpu', 'released', 'open handle']);
+    assert.deepEqual(stream.acks, [13], 'writes still flow while reads wait');
+    assert.equal(stream.pulls, 1);
+    opened.resolve('handle');
+    await turn();
+    assert.equal(seen.at(-1), 'read');
+    assert.equal(engine.stats.bytesIn, first.length);
+    assert.equal(stream.pulls, 1);
+    read.resolve();
+    await turn();
+    assert.deepEqual(stream.acks, [13, 14]);
+    assert.deepEqual(seen.slice(-2), ['bgra', 'rgba']);
+    assert.equal(stream.pulls, 2);
+    stream.push(cat(copy.subarray(3), copy, bytes(cat(u8(9), u32(1, 5)))));
+    await turn();
+    assert.deepEqual(seen.slice(-3), ['rgba', 'rgba', 'close handle']);
+    assert.equal(stream.pulls, 3);
+  } finally { engine.dispose(); }
+});
+
+test('session: vsock reset while paused admits a fresh replay, the old image cannot unpause or ACK it', async () => {
+  const a = sessionStream(), b = sessionStream();
+  const old = Promise.withResolvers<string>(), fresh = Promise.withResolvers<string>();
+  const images = [old, fresh], released: unknown[] = [];
+  async function* streams() { yield a; yield b; }
+  const engine = await createEngine({
+    wasm, link: createStreamLink(streams()),
+    gpu: { resolveExternal: () => images.shift()!.promise, release: (image) => released.push(image) },
+    onEvent() {},
+  });
+  engine.start();
+  try {
+    await turn();
+    const replay = bytes(cat(greeting, external, event(13)));
+    a.push(replay);
+    await turn();
+    assert.equal(a.pulls, 1);
+    a.push(bytes(buffer(1, 7, 1, 1, 0x33))); // outstanding bytes hide EOF from reader.closed
+    a.reset();
+    await turn();
+    assert.equal(b.pulls, 1);
+    b.push(replay);
+    await turn();
+    old.resolve('old');
+    await turn();
+    assert.deepEqual(released, ['old']);
+    assert.deepEqual(a.acks, []);
+    assert.deepEqual(b.acks, []);
+    assert.equal(b.pulls, 1);
+    assert.equal(engine.stats.commits, 0);
+    fresh.resolve('fresh');
+    await turn();
+    assert.deepEqual(released, ['old', 'fresh']);
+    assert.deepEqual(b.acks, [13]);
+    assert.equal(b.pulls, 2);
+    assert.equal(engine.stats.commits, 1);
+  } finally { engine.dispose(); }
+});
+
+test('session: reposition a child after the last frame of a message finishes asynchronously', async () => {
+  const image = Promise.withResolvers<string>();
+  const { engine, events, link } = await setup(undefined, undefined, { resolveExternal: () => image.promise });
+  const child = (x: number) => surface(1, 8, { role: 2, root: 7, parent: 7, x });
+  link.cb!.onMessage(msg(greeting, child(0), buffer(1, 8, 1, 1, 0x55)));
+  events.length = 0;
+  link.cb!.onMessage(msg(child(9), external));
+  assert.equal(events.length, 0);
+  image.resolve('image');
+  await turn();
+  assert.deepEqual(events.map((e) => [e.type, e.surface, e.x]), [['commit', 7, 0], ['position', 8, 9]]);
+  engine.dispose();
+});
+
+test('session external image is resolved before synced, released and acknowledged', async () => {
+  const images: unknown[] = [];
+  const { engine, events, take, link } = await setup(undefined, undefined, {
+    resolveExternal: ({ id }) => ({ id }),
+    release: (image) => images.push(image),
+  });
+  link.cb!.onMessage(msg(feature(4, u64(SID)), feature(5)));
+  take();
+  assert.equal(engine.externalBuffers(), true);
+  const commit = cat(u8(10), u32(1, 7, 13, 1, 3, 24), u64(SID), u32(4, 2, 0x34325258, 0), i32(0, 0, 4, 2));
+  link.cb!.onMessage(msg(connOpen(1), surface(1, 7, { role: 1, root: 7 }), commit, event(13)));
+  assert.deepEqual(events.slice(-2).map((e) => e.type), ['commit', 'synced']);
+  assert.deepEqual(images, [{ id: SID }]);
+  assert.deepEqual(take(), [hex(cat(u8(11), u32(1, 13)))]);
+  // One tick on the first display frame after one or more COMMITs.
+  // Ignore the headless clock and stay quiet when nothing changed.
+  const t = Math.ceil(performance.now()) + 100;
+  const frame = (offset: number) => engine.tick(t + offset, 1000 / 60);
+  const tick = hex(call(42, u32(16_666_667, 0)));
+  engine.tick(t);
+  assert.deepEqual(take(), []);
+  frame(0);
+  assert.deepEqual(take(), [tick]);
+  link.cb!.onMessage(msg(commit));
+  link.cb!.onMessage(msg(commit));
+  take();
+  frame(16);
+  assert.deepEqual(take(), [tick]);
+  frame(500);
+  assert.deepEqual(take(), []);
+  link.cb!.onMessage(msg(commit));
+  take();
+  frame(516);
+  assert.deepEqual(take(), [tick]);
+  engine.dispose();
 });
 
 test('decorations \'server\' rides init (its third word), bounds follow as set_bounds; later setBounds is CALL 30; EVENT 16 is a decoration event', async () => {
@@ -289,6 +616,7 @@ test('input and window calls are CALL frames with the contract\'s bytes', async 
   engine.dragCancel();
   engine.setScale(3, 300);
   engine.setOutput(800, 600);
+  engine.setSuspended(true);
   engine.setSuspended(false);
   assert.deepEqual(take(), [
     call(6, u32(7, 10), i32(fx(1.5), fx(2))),
@@ -319,6 +647,7 @@ test('input and window calls are CALL frames with the contract\'s bytes', async 
     call(26),
     call(3, i32(3, 300)),
     call(4, i32(800, 600)),
+    call(5, u32(1)),
     call(5, u32(0)),
   ].map(hex));
 });

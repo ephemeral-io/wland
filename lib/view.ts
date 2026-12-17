@@ -112,9 +112,16 @@ export interface ViewOptions {
   /** Window list changed: a window came or went, its title, app id, size
    *  hints, decoration, role or states changed. */
   onWindowsChange?(): void;
+  /** A toplevel lost its WebGL context and has a blank replacement
+   *  canvas. createWland asks the session for a fresh full image. */
+  onRepaint?(conn: number, surface: number): void;
   /** WebGL present for toplevels: 'auto' (only on hardware-accelerated
    *  WebGL), 'always', or 'never'. Default 'auto'. */
   webgl?: 'auto' | 'always' | 'never';
+  /** Before creating a WebGL presenter, compare this limit to the number
+   *  live across all views in this module (including popouts). Use 2D
+   *  beyond it to leave contexts for an embedded renderer. Default unlimited. */
+  webglLimit?: number;
   /** A new toplevel's canvas takes the page's focus at its first commit,
    *  which input turns into keyboard focus. Default true; false for an
    *  embedder that decides focus (InputOptions.autoFocus false): a new
@@ -228,16 +235,21 @@ function imageSetFn(): string {
   return '';
 }
 
+// Browsers may evict an older context, including the one an embedder
+// uses to run an application's GL commands, before reporting exhaustion.
+let liveGLPresenters = 0;
+
 export function createView(options: ViewOptions): View {
   const { container } = options;
   if (!container) throw new Error('createView: options.container is required');
   const log = options.log || (() => {});
   const onWindowsChange = options.onWindowsChange || (() => {});
   const mode = options.webgl || 'auto';
+  const glLimit = options.webglLimit ?? Infinity;
   const manageDisplay = options.manageDisplay !== false;
   // probe now, while the page is calm (no apps, a tiny off-DOM canvas) —
   // never lazily during an app's first large present
-  let useGL = mode === 'always' || (mode === 'auto' && probeWebGL(log));
+  let useGL = glLimit > 0 && (mode === 'always' || (mode === 'auto' && probeWebGL(log)));
 
   const surfaces = new Map<string, Surface>(); // key → record
   const byCanvas = new WeakMap<object, Surface>(); // canvas or hit element → record
@@ -361,7 +373,7 @@ export function createView(options: ViewOptions): View {
 
   function dropSurface(s: Surface) {
     if (overlay && overlay.s === s) overlay = null;
-    try { if (s.presenter) s.presenter.dispose(); } catch { /* */ }
+    releasePresenter(s);
     s.canvas.remove();
     if (s.hit) s.hit.remove();
     surfaces.delete(s.key);
@@ -620,15 +632,23 @@ export function createView(options: ViewOptions): View {
     overlay = null;
   }
 
+  function releasePresenter(s: Surface) {
+    const p = s.presenter;
+    if (!p) return;
+    s.presenter = null;
+    if (p.kind !== '2d') liveGLPresenters--;
+    try { p.dispose(); } catch { /* */ }
+  }
+
   function presenterFor(s: Surface): Presenter {
     if (s.presenter) return s.presenter;
     // GL only for toplevels. A surface still role-less at its first commit
     // (a cursor buffer before set_cursor) never becomes a toplevel — xdg
     // forbids a buffer before the first configure — so caching 2d is safe.
     let p = null;
-    if (s.role === ROLE_TOPLEVEL && useGL && !s.force2d) {
+    if (s.role === ROLE_TOPLEVEL && useGL && !s.force2d && liveGLPresenters < glLimit) {
       p = makeGLPresenter(s.canvas, log, () => downgrade(s));
-      if (p) { stats.webgl++; log(`present: ${s.key} → ${p.kind}`); }
+      if (p) { liveGLPresenters++; stats.webgl++; log(`present: ${s.key} → ${p.kind}`); }
     }
     if (!p) { p = make2DPresenter(s.canvas); stats.canvas2d++; }
     s.presenter = p;
@@ -636,19 +656,19 @@ export function createView(options: ViewOptions): View {
   }
 
   // WebGL context lost: stop making GL contexts and swap this canvas for a
-  // fresh 2d one in place (a GL canvas can't get a 2d context). It starts
-  // blank and repaints as the app damages it.
+  // fresh 2d one in place (a GL canvas can't get a 2d context). A static
+  // window may never damage itself again. Ask for its retained image.
   function downgrade(s: Surface) {
     useGL = false;
     log(`webgl context lost on ${s.key} — falling back to 2d`);
-    try { s.presenter?.dispose(); } catch { /* */ }
+    releasePresenter(s);
     const fresh = s.canvas.cloneNode(false) as HTMLCanvasElement; // attrs: data-wland, size, style, tabindex
     s.canvas.replaceWith(fresh);
     byCanvas.delete(s.canvas);
     s.canvas = fresh;
     byCanvas.set(fresh, s);
-    s.presenter = null;
     s.force2d = true;
+    if (s.role === ROLE_TOPLEVEL) options.onRepaint?.(s.conn, s.surface);
   }
 
   function handle(ev: Event) {

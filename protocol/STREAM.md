@@ -59,9 +59,15 @@ backend**, also fixed at startup:
 External buffers (`wland_external_buffer_manager_v1`, only on a relay
 started with `--external-buffers` in front of an embedder that resolves
 them, see FEATURE `external_buffer`) are neither: a client names content
-only the embedder knows by an opaque id — no fd, no pixels — and each commit
-travels as a COMMIT of buffer kind 3, released when the engine ACKs it,
-whatever the buffer and dmabuf backends are.
+only the embedder knows by an opaque id. Each commit travels as a COMMIT of
+buffer kind 3 without fds or pixels, released when the engine ACKs it,
+whatever the buffer and dmabuf backends are. Version 2's optional lifetime
+lease remains local to the session relay.
+
+In a session, the engine's ACK to the relay waits until the viewer
+finishes reading and the surface gives up the buffer. Session kwshm
+buffers that cannot be exported use the copy path when readable.
+See [session reattachment](#profiles-passthrough-and-session).
 
 Only an engine that can draw those resources offers linux-dmabuf in front
 of a `virtgpu` relay: the relay says how its dmabuf commits travel (FEATURE
@@ -193,10 +199,11 @@ transform; rects past the server's cap merge into bounding boxes;
 first ship, a dim change, or the first pixels after the surface showed a
 GPU resource (COMMIT kind virtgpu) degrade to one full-buffer rect — see
 COMMIT's "Damage").
-Pixels are **canvas-ready RGBA**: the server swizzles wl_shm xrgb8888/argb8888
-(little-endian BGRX/BGRA bytes) at ship time, forcing alpha 0xff for xrgb and
-passing argb's (premultiplied) alpha through unchanged —
-the browser paints them straight into a 2D canvas with no per-pixel work.
+Pixels are **premultiplied RGBA**. The server swizzles wl_shm
+xrgb8888/argb8888 (little-endian BGRX/BGRA bytes) at ship time, forcing
+alpha 0xff for xrgb and passing argb's premultiplied channels through.
+The GL canvas consumes these directly. A 2D canvas needs straight alpha
+for ImageData, which the presenter computes for translucent pixels.
 Rects never overlap the buffer edge; coords are buffer-local. Commits with no
 effective damage ship **nothing** (no 0-rect frames).
 
@@ -514,9 +521,10 @@ the backing's life ends, `ioctl(kwshm_fd, KWSHM_IOC_RELEASE, &id)` (a `u32`).
 `_IOC` encoding, which aarch64 uses; from unkernel's
 `include/uapi/linux/kwshm.h`). Export failures (`ENOSPC`: 4096 exports;
 `ENOMEM`: the half-of-RAM pin limit; `EINVAL`: range outside the file — a
-pool larger than its file lands here) leave
-the buffer without a handle: it is treated as unreadable (no COMMIT, released
-at commit time). An export pins its pages: a client truncating the file
+pool larger than its file lands here) leave the buffer without a handle.
+Passthrough treats it as unreadable. A session tries the regular copy
+backend for this buffer, including for files outside tmpfs. Both release
+it at commit time. An export pins its pages: a client truncating the file
 afterwards leaves the host reading the old (pinned) pages, never a fault. Host side: kwshm announces a guest export's page list to the
 host before the ioctl returns, so the id is always resolvable by the time
 this frame arrives. A host binding must stay bound to *that* export: once the
@@ -561,7 +569,7 @@ unknown or broken handle is ignored.
 u8  type = 0x0a
 u32 conn_id
 u32 surface_id
-u32 serial            ← per conn: 1, 2, 3, … (+1 per COMMIT; never 0)
+u32 serial            ← per conn: 1, 2, 3, … (skips 0 and serials still in use on wrap)
 u32 n_rects
 u32 kind              ← buffer kind: 1 = shm, 2 = virtgpu, 3 = external (0 is never valid)
 u32 ref_len
@@ -592,12 +600,13 @@ them. Those are the only formats the compositor advertises (`wl_shm.format`
 
 **When it is sent.** For a `wl_surface.commit` whose surface has a current
 buffer (attached by this commit or an earlier one) with non-empty effective
-damage — the same condition under which the copy backend ships BUFFER. Not
-for: commits with no effective damage, `attach(null)`, untracked buffers,
+damage. A session retaining a buffer reference also sends a full COMMIT
+when an attachment with no effective damage replaces the current buffer.
+No COMMIT for a commit without damage or attachment, `attach(null)`, untracked buffers,
 buffers that do not fit their pool (zero dims, stride < width·4, offset +
 stride·height > pool size), formats other than 0/1, or buffers the relay could
-not open a handle for. Those commits present nothing; whether they owe a
-release is decided as for any commit (below).
+not open a handle for. Only the session's kwshm copy fallback can present
+the latter (BUFFER or BUFFER_LZ). Release is decided as for any commit (below).
 
 **Damage.** Accumulated `wl_surface.damage` (scaled by the buffer scale) and
 `damage_buffer` since the previous commit, clamped to the buffer, empties
@@ -647,10 +656,9 @@ frames, in order, until the read settles), hands the presenter a commit event
 (`format` `'bgra'` for ARGB8888, `'bgrx'` for XRGB8888, plus `stride` — or,
 for a view that presents with 2D only, packed `'rgba'` converted by the core's
 `wland_swizzle`), and ACKs once that event's synchronous dispatch has
-returned. Alpha policy matches the copy backend: XRGB alpha becomes 0xff,
-ARGB alpha passes through unchanged (`wland_swizzle`, or the 2D presenter's
-JS swizzle for 2D surfaces beside GL ones; the GL presenter swaps channels and
-forces alpha in its shader).
+returned. As with the copy backend, the GL presenter takes ARGB
+premultiplied. It swaps channels and forces XRGB alpha to 1 in its shader.
+The 2D presenter converts to ImageData for both packed and strided commits.
 
 Buffer kind **2 = virtgpu**: a GPU resource the embedder's renderer holds,
 named instead of shipped. wlandr emits it with `--dmabuf virtgpu` (below,
@@ -777,8 +785,8 @@ one is ACKed without presenting.
 When it is sent, damage, the full-buffer rule: as kind virtgpu, and the two
 are ONE kind of content for that rule (an image the embedder resolved; a
 surface moving between them needs no full rect, moving to or from pixels
-does). A commit with no effective damage sends nothing — a client must
-damage what changed.
+does). A client must damage what changed. As with shm, the session
+profile also sends a full COMMIT for a replacement without damage.
 
 The contract with the embedder is kind virtgpu's (above; the reference
 engine: `GpuSource.resolveExternal`), with these differences:
@@ -787,11 +795,28 @@ engine: `GpuSource.resolveExternal`), with these differences:
   no device and waits for nothing. The client has its content complete at
   the embedder before `wl_surface.commit` (or the resolver waits — a
   promise, which stalls the whole link, frame callbacks included).
-- *Ids.* The relay holds nothing for an id: after `wl_buffer.destroy` of a
-  busy buffer, or a conn's end, a COMMIT naming it may still be in flight
+- *Ids.* After `wl_buffer.destroy` of a busy buffer, or a conn's end, a
+  COMMIT naming it may still be in flight
   and no release will tell the client when it was consumed. So an id names
   one content object for good (the client never reuses it for another),
   and a resolver given an id it no longer has shows nothing (null).
+- *Leases.* With `--profile session --link SPEC --external-buffers`, a
+  relay that advertises version 2 of the Wayland global accepts
+  `retain(buffer: wl_buffer, lease: fd)` (opcode 2, signature `2oh`).
+  Passthrough and earlier implementations of this global offer v1 only.
+  Bind the advertised version up to 2. Only a v2 binding can send
+  `retain`. A driver can pass a dedicated fd **after** its last commit
+  and **before** destroying its proxies to keep the content alive at
+  the embedder. The request and fd stay in the relay. No STREAM frame,
+  read, write or additional request per frame is involved.
+  The relay closes its copy at the end of that buffer's busy period, or
+  on app disconnect. Manager and buffer destruction, object id reuse,
+  viewer disconnect and replay do not by themselves retire the front.
+  One fd covers all outstanding uses of the buffer, including further
+  commits while busy. The relay holds up to 64 lease descriptors across
+  all clients. For an idle, unknown or non-external buffer, a duplicate
+  lease, or insufficient capacity, it closes just the incoming fd at
+  once. The existing front, leases and release rules are unchanged.
 - *Namespace.* Ids are not scoped by conn: any client that binds the global
   can name any id. An embedder that needs them apart puts its own
   unguessable token into the id.
@@ -926,7 +951,8 @@ Which it is is known at the link's first frame that is not a FEATURE
 
 **5 = external_buffer**: the relay tracks
 `wland_external_buffer_manager_v1` buffers and names them in COMMITs of
-kind external (wlandr: `--external-buffers`; not with `--profile session`).
+kind external (`wlandr --external-buffers`). In the session profile the
+embedder supplies the resolver for all viewers before clients connect.
 Bytes: none (any are ignored). The compositor advertises the global only
 with this frame AND an embedder that resolves external buffers
 (`wland_set_gpu_source` bit 1; the reference engine: `EngineOptions.gpu`
@@ -934,7 +960,8 @@ has `resolveExternal`) — so to a client the global's presence means its ids
 will be resolved, and its absence means "use wl_shm". A bind of it while
 not advertised is a protocol error. An engine that predates the feature
 skips the frame, a relay that predates it sends none: either way the global
-is not offered. The reference browser: `Engine.externalBuffers()`.
+is not offered. This FEATURE does not negotiate leases. Clients use the
+Wayland registry version. The reference browser: `Engine.externalBuffers()`.
 
 ### 0x0d DMABUF_CREATED — a server-made dmabuf wl_buffer, browser→server only
 
@@ -1060,8 +1087,8 @@ stays far below kwshm's 4096.
 ## Buffer release
 
 `wl_buffer.release` has one sender, the relay (`finishCommit` and the ACK
-path). The engine never releases. The same ledger serves wl_shm and
-linux-dmabuf buffers. The relay keeps, per wl_buffer:
+path). The engine never releases. The same ledger serves wl_shm,
+linux-dmabuf and external buffers. The relay keeps, per wl_buffer:
 
 - `owed` — an attach-latching commit of this buffer has not been released;
 - `busy` — COMMITs naming this buffer not yet ACKed (a count: the same buffer
@@ -1074,7 +1101,7 @@ linux-dmabuf buffers. The relay keeps, per wl_buffer:
 | COMMIT sent for B | `busy(B) += 1` |
 | after any commit, whether or not a COMMIT was sent | if `owed(B) && busy(B) == 0`: release B, `owed(B) = false` |
 | ACK of a COMMIT naming B | `busy(B) -= 1`; then the same check |
-| `wl_buffer.destroy(B)` | B is forgotten: no release, ever (the engine's `delete_id` frees the id for reuse, and a late release would hit the new object). Its un-ACKed COMMITs still hold their handle (kind 2: their resource) |
+| `wl_buffer.destroy(B)` | B is forgotten: no release, ever (the engine's `delete_id` frees the id for reuse, and a late release would hit the new object). Its un-ACKed COMMITs still hold their handle, resource or optional external lease |
 | `wl_surface.destroy` | nothing (buffers are independent of surfaces) |
 | conn closes / link drops | everything dropped, no releases |
 
@@ -1198,10 +1225,24 @@ On a session link:
   `wland_*` export call, an EVENT one `js_*` import call, SURFACE carries
   what the synchronous `wland_surface_*` getters return.
 
-Initial version limits: the copy buffer backend only (`--buffers copy`,
-`--dmabuf` none or `readback`), so pixels are BUFFER / BUFFER_LZ and no
-COMMIT/ACK/HANDLE frame occurs; wlandr refuses other combinations with
-`--profile session`.
+Relays listing `session-buffers` in `--version` support all three COMMIT
+kinds over `--link`. The embedder must provide the corresponding resolvers
+on every attachment. The relay may advertise GPU globals before a viewer
+attaches. With external buffers it sends FEATURE external_buffer immediately
+after FEATURE session. Other session relays use BUFFER / BUFFER_LZ only.
+
+For a referenced surface the session retains the current COMMIT. Its
+pending serial keeps the shm export, GEM reference or client buffer busy
+across disconnects and machine snapshots. A viewer ACK finishes its read.
+The session ACKs the underlying relay once **both** the read is finished
+and a new image replaces the commit or the surface loses its content. A
+disconnect finishes all that viewer's reads. A retained commit may thus
+appear on a later link with the same serial and full damage, even when the
+previous viewer already ACKed it. A requested repaint can also reuse that
+serial on the same link after its previous ACK. ACK each COMMIT exactly
+once. ACKs for serials with no outstanding read are ignored.
+A copied image still uses the relay's pixel shadow. No extra shadow is
+made for references.
 
 ### Argument encoding (CALL, EVENT)
 
@@ -1243,7 +1284,7 @@ u8  args[len]
 
 | op | call | args |
 | --- | --- | --- |
-| 1 | init | i32 scale, i32 scale_120, u32 decorations (1 = the viewer draws window frames: EngineOptions.decorations 'server'; 0 or absent = client-side), u32 keymap_follows (1 = the viewer's set_keymap is its next CALL: the keymap apps have stays until it comes; 0 or absent = back to the built-in keymap. Sent only when 1) |
+| 1 | init | i32 scale, i32 scale_120, u32 decorations (1 = the viewer draws window frames, 0 or absent = client-side), u32 keymap_follows (1 = keep the current keymap until set_keymap, 0 or absent = use the built-in keymap), u32 no_trace (1 = skip per-request log events, 0 or absent = trace requests). Trailing zeros can be omitted. |
 | 2 | set_gpu_source | u32 has |
 | 3 | set_dpr | i32 scale, i32 scale_120 |
 | 4 | desktop_size | i32 w, i32 h |
@@ -1284,6 +1325,8 @@ u8  args[len]
 | 39 | drag_begin | bytes mimes (NUL-separated, 1…32 distinct, each ≤ 256 bytes), u32 actions (1 copy \| 2 move) — the viewer's own drag (an HTML drag over its page): offered to the app under it like an app's drag, driven by drag_motion and drag_drop / drag_cancel; refused (logged, nothing begins) during an app's drag or malformed |
 | 40 | drag_data | bytes packed (set_selection's packing; len 0: none) — the viewer's drag's bytes, once, before drag_drop: receives held for them are answered |
 | 41 | set_keymap | bytes text (an xkb keymap; len 0: the built-in US), bytes mods (its modifier keys: u32 each, key \| mask << 16 \| lock << 24, as wland_set_keymap takes them) — every app's wl_keyboards are sent it at once, and keyboards made later; refused (logged, nothing changes) over 1 MiB, with a NUL, or a malformed mods list. Until the next viewer's init |
+| 42 | set_refresh | u32 display period in nanoseconds, clamped to 24–240 Hz. Default 60 Hz on each init. Optional u32 display frame age in microseconds, clamped to one period. |
+| 43 | repaint | u32 conn, u32 surface. Request the entire current image of a mapped toplevel, e.g. after losing its WebGL context. |
 
 **init is the attach.** A viewer sends it once, first, when it has seen
 FEATURE session (followed by its set_gpu_source / desktop_size /
@@ -1302,8 +1345,9 @@ size_limits unless all 0, decoration when decorated, acked with the
 configure the toplevel last committed, the interactive state
 kinds 2/6/8 that are set),
 parents before what hangs from them, then
-for every surface with content one BUFFER (or BUFFER_LZ) holding its whole
-current image as one damage rect, then the current cursor, text_input,
+for every surface with content one BUFFER, BUFFER_LZ or COMMIT with its whole
+current image as one damage rect (all open HANDLE_OPENs follow the CONN_OPENs
+before any COMMIT), then the current cursor, text_input,
 pointer_lock, touch_bound (for each app that has a wl_touch), selection
 and keyboard_locks_state EVENTs, then EVENT
 `synced`. Nothing but the FEATURE frame(s) is sent to a viewer before its
@@ -1316,9 +1360,28 @@ snapshot (taken in one step of the compositor); CALLs the viewer sends
 while it is still arriving (its window manager focusing toplevels as they
 map) are applied after it, in order.
 
-There is no tick: the relay runs the frame clock itself (frame callbacks
-and presentation feedback at its ~60 Hz pace while a viewer is attached,
-slowly while none is). There is no note_buffer_size: the relay notes the
+**Repaint** sends one full BUFFER, BUFFER_LZ or COMMIT, using the same
+handles the viewer already has. It leaves the scene, seat and application
+unchanged. If the viewer is still reading that COMMIT, the relay coalesces
+requests until its ACK. If another image replaces it first, the relay sends
+that image in full instead. Losing the content or detaching cancels the
+request. Older relays ignore CALL 43. Their viewers must wait for the app
+to redraw or reconnect to get a complete image.
+
+The relay delivers frame callbacks and presentation feedback. The viewer
+sends set_refresh at the first display frame after acknowledging one or
+more COMMITs. The presence of the age argument, including zero, tells
+the relay to tick the compositor for that frame. The age dates feedback
+to the frame start, subject to link latency. Closely spaced calls (less
+than a third of a period apart) count as one tick. With no new COMMITs
+the viewer only reports significant rate changes, omitting the age.
+
+The relay also has a timer. It skips ticks for one and a half periods
+after a viewer tick. This keeps copy-only, headless and stalled viewers,
+and apps requesting callbacks without changing pixels, from depending on
+display messages. Older relays ignore unknown CALLs and trailing arguments.
+With no viewer, or while the viewer reports that it is suspended, the
+relay ticks at about 4 Hz. The relay notes the
 dims of every pixel frame itself, before the SURFACE that precedes it.
 
 set_selection and read_selection have no synchronous result: the outcome

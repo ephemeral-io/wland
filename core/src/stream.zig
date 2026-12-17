@@ -848,6 +848,8 @@ pub const CallOp = enum(u16) {
     drag_begin = 39,
     drag_data = 40,
     set_keymap = 41,
+    set_refresh = 42,
+    repaint = 43,
     _,
 };
 

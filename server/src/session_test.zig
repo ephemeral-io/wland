@@ -42,6 +42,13 @@ const Viewer = struct {
         try writeAll(self.fds[1], buf[0 .. stream.record_header_len + frame.len]);
     }
 
+    fn ack(self: *Viewer, serial: u32) !void {
+        var buf: [stream.record_header_len + stream.ack_len]u8 = undefined;
+        stream.writeRecordHeader(buf[0..stream.record_header_len], stream.ack_len);
+        stream.writeAck(buf[stream.record_header_len..], 1, serial);
+        try writeAll(self.fds[1], &buf);
+    }
+
     fn init(self: *Viewer) !void {
         try self.call(.init, &(le(1) ++ le(120)));
     }
@@ -117,9 +124,17 @@ const Rig = struct {
     n_viewers: usize = 0,
 
     fn start(self: *Rig, gpa: std.mem.Allocator) !void {
+        return self.startWithBuffers(gpa, .copy);
+    }
+
+    fn startWithBuffers(self: *Rig, gpa: std.mem.Allocator, backend: @import("buffers.zig").Backend) !void {
+        return self.startWithExternal(gpa, backend, false);
+    }
+
+    fn startWithExternal(self: *Rig, gpa: std.mem.Allocator, backend: @import("buffers.zig").Backend, external: bool) !void {
         self.* = .{ .gpa = gpa, .threaded = .init(gpa, .{}), .relay = undefined, .session = undefined };
         const io = self.threaded.io();
-        self.relay = .{ .io = io, .gpa = gpa };
+        self.relay = .{ .io = io, .gpa = gpa, .backend = backend, .external = external };
         self.session = try Session.create(gpa, io);
         try self.session.start(&self.relay);
     }
@@ -207,6 +222,13 @@ const Rig = struct {
         }.pred);
     }
 
+    fn expectShadows(self: *Rig, count: usize) !void {
+        const s = self.session;
+        s.mutex.lockUncancelable(s.io);
+        defer s.mutex.unlock(s.io);
+        try std.testing.expectEqual(count, s.shadows.count());
+    }
+
     /// Pump for `ms` (whatever arrives is recorded).
     fn idle(self: *Rig, ms: i64) !void {
         const io = self.threaded.io();
@@ -219,7 +241,7 @@ const Rig = struct {
     }
 };
 
-const Window = struct { registry: u32, compositor: u32, shm: u32, surface: u32, toplevel: u32, seat: u32, pointer: u32 };
+const Window = struct { registry: u32, compositor: u32, shm: u32, surface: u32, xdg_surface: u32, toplevel: u32, seat: u32, pointer: u32 };
 
 fn bind(c: *Client, registry: u32, comptime iface: []const u8, version: u32) !u32 {
     const name = c.globalName(registry, iface) orelse return error.MissingGlobal;
@@ -240,6 +262,7 @@ fn openWindow(rig: *Rig, c: *Client) !Window {
         .compositor = try bind(c, registry, "wl_compositor", 6),
         .shm = try bind(c, registry, "wl_shm", 1),
         .surface = undefined,
+        .xdg_surface = undefined,
         .toplevel = undefined,
         .seat = try bind(c, registry, "wl_seat", 5),
         .pointer = undefined,
@@ -250,6 +273,7 @@ fn openWindow(rig: *Rig, c: *Client) !Window {
     w.surface = c.newId();
     try c.send(w.compositor, comptime op("wl_compositor", .request, "create_surface"), &.{.{ .new_id = w.surface }});
     const xdg_surface = c.newId();
+    w.xdg_surface = xdg_surface;
     try c.send(wm, comptime op("xdg_wm_base", .request, "get_xdg_surface"), &.{ .{ .new_id = xdg_surface }, .{ .object = w.surface } });
     w.toplevel = c.newId();
     try c.send(xdg_surface, comptime op("xdg_surface", .request, "get_toplevel"), &.{.{ .new_id = w.toplevel }});
@@ -263,20 +287,28 @@ fn openWindow(rig: *Rig, c: *Client) !Window {
     return w;
 }
 
-/// A 4×2 XRGB buffer (LE words 0x0010_20xx + i → RGBA 10 20 xx+i ff),
-/// attached, damaged and committed.
-fn present(c: *Client, w: Window, base: u32) !void {
-    var pixels: [4 * 2 * 4]u8 = undefined;
-    for (0..8) |i| std.mem.writeInt(u32, pixels[i * 4 ..][0..4], 0x0010_2000 + base + @as(u32, @intCast(i)), .little);
+/// A 4×2 XRGB buffer (LE words 0x0010_20xx + i → RGBA 10 20 xx+i ff).
+fn makeBuffer(c: *Client, w: Window, base: u32) !u32 {
+    return makeSizedBuffer(c, w, base, 4, 2);
+}
+
+fn makeSizedBuffer(c: *Client, w: Window, base: u32, comptime width: comptime_int, comptime height: comptime_int) !u32 {
+    var pixels: [width * height * 4]u8 = undefined;
+    for (0..width * height) |i| std.mem.writeInt(u32, pixels[i * 4 ..][0..4], 0x0010_2000 + base + @as(u32, @intCast(i)), .little);
     const fd = try shm.createMemfd("session-test", &pixels);
     defer _ = linux.close(fd);
     const pool = c.newId();
     try c.sendFd(w.shm, comptime op("wl_shm", .request, "create_pool"), &.{ .{ .new_id = pool }, .fd, .{ .int = pixels.len } }, fd);
     const buffer = c.newId();
     try c.send(pool, comptime op("wl_shm_pool", .request, "create_buffer"), &.{
-        .{ .new_id = buffer }, .{ .int = 0 }, .{ .int = 4 }, .{ .int = 2 }, .{ .int = 16 }, .{ .uint = 1 },
+        .{ .new_id = buffer }, .{ .int = 0 }, .{ .int = width }, .{ .int = height }, .{ .int = width * 4 }, .{ .uint = 1 },
     });
     try c.send(pool, comptime op("wl_shm_pool", .request, "destroy"), &.{});
+    return buffer;
+}
+
+fn present(c: *Client, w: Window, base: u32) !void {
+    const buffer = try makeBuffer(c, w, base);
     try c.send(w.surface, comptime op("wl_surface", .request, "attach"), &.{ .{ .object = buffer }, .{ .int = 0 }, .{ .int = 0 } });
     try c.send(w.surface, comptime op("wl_surface", .request, "damage_buffer"), &.{ .{ .int = 0 }, .{ .int = 0 }, .{ .int = 4 }, .{ .int = 2 } });
     try c.send(w.surface, comptime op("wl_surface", .request, "commit"), &.{});
@@ -1061,8 +1093,708 @@ test "session: set_gpu_source is a bitmask — bit 0 says virtgpu; bit 1 (extern
         }.pred);
         rig.session.mutex.lockUncancelable(rig.session.io);
         defer rig.session.mutex.unlock(rig.session.io);
-        // the session relay takes no --external-buffers: never offered
+        // this session was started without --external-buffers
         try std.testing.expect(!rig.session.comp.external_source);
         try std.testing.expect(!rig.session.comp.externalOffered());
     }
+}
+
+fn waitRelease(rig: *Rig, c: *Client, id: u32) !void {
+    const Target = struct { c: *Client, id: u32 };
+    try rig.until(Target{ .c = c, .id = id }, struct {
+        fn ready(t: Target) bool {
+            return t.c.count(t.id, comptime op("wl_buffer", .event, "release")) > 0;
+        }
+    }.ready);
+}
+
+// A viewer-side round trip, independent of the app thread. With no
+// selection the relay answers immediately, after earlier viewer messages.
+fn viewerRoundtrip(rig: *Rig, v: *Viewer) !void {
+    const Check = struct { v: *Viewer, from: usize };
+    try v.call(.read_selection, &(le(10) ++ "text/plain".* ++ le(7) ++ le(1000)));
+    try rig.until(Check{ .v = v, .from = v.frames.items.len }, struct {
+        fn done(x: Check) bool {
+            return x.v.findEvent(x.from, .selection_data) != null;
+        }
+    }.done);
+}
+
+const external_iface = "wland_external_buffer_manager_v1";
+
+fn makeExternal(c: *Client, manager: u32, buffer: u32, id: u32) !void {
+    try c.send(manager, comptime op(external_iface, .request, "create_buffer"), &.{
+        .{ .new_id = buffer }, .{ .uint = 0 }, .{ .uint = id },
+        .{ .int = 4 },         .{ .int = 2 },  .{ .uint = 0x34325241 },
+        .{ .uint = 0 },
+    });
+}
+
+fn attachCommit(c: *Client, w: Window, buffer: u32) !void {
+    try c.send(w.surface, comptime op("wl_surface", .request, "attach"), &.{ .{ .object = buffer }, .{ .int = 0 }, .{ .int = 0 } });
+    try c.send(w.surface, comptime op("wl_surface", .request, "damage_buffer"), &.{ .{ .int = 0 }, .{ .int = 0 }, .{ .int = 4 }, .{ .int = 2 } });
+    try c.send(w.surface, comptime op("wl_surface", .request, "commit"), &.{});
+}
+
+/// After sendFd the relay owns the only write end. EOF means it closed
+/// the lease, EAGAIN that it is still held. No data may ever arrive.
+fn retain(c: *Client, manager: u32, buffer: u32) !i32 {
+    var pipe: [2]i32 = undefined;
+    if (linux.errno(linux.pipe2(&pipe, .{ .CLOEXEC = true, .NONBLOCK = true })) != .SUCCESS) return error.PipeFailed;
+    defer _ = linux.close(pipe[1]);
+    errdefer _ = linux.close(pipe[0]);
+    try c.sendFd(manager, comptime op(external_iface, .request, "retain"), &.{ .{ .object = buffer }, .fd }, pipe[1]);
+    return pipe[0];
+}
+
+fn expectLease(fd: i32, open: bool) !void {
+    var b: [1]u8 = undefined;
+    if (open) {
+        try std.testing.expect(linux.errno(linux.read(fd, &b, 1)) == .AGAIN);
+    } else {
+        try harness.waitReadable(fd);
+        try std.testing.expectEqual(0, linux.read(fd, &b, 1));
+    }
+}
+
+test "session external: leases survive proxy destruction, id reuse and viewer changes until the last read and front retire" {
+    var rig: Rig = undefined;
+    try rig.startWithExternal(std.testing.allocator, .copy, true);
+    defer rig.stop();
+    const c = try rig.connect();
+    const w = try openWindow(&rig, c);
+    const manager = try bind(c, w.registry, external_iface, 2);
+    const b = c.newId();
+    const v = try rig.viewer();
+    try v.init();
+    try rig.synced(v);
+
+    try makeExternal(c, manager, b, 11);
+    try attachCommit(c, w, b);
+    try attachCommit(c, w, b);
+    const old = try retain(c, manager, b);
+    defer _ = linux.close(old);
+    try c.send(b, comptime op("wl_buffer", .request, "destroy"), &.{});
+    try c.send(manager, comptime op(external_iface, .request, "destroy"), &.{});
+    try rig.roundtrip(c);
+    try std.testing.expectEqual(1, rig.relay.external_leases.load(.monotonic)); // two reads, one fd
+
+    // Reuse the wl_buffer id for unrelated content before either read
+    // finishes. Neither the late ACKs nor the lease may follow the id.
+    const next = try bind(c, w.registry, external_iface, 2);
+    try makeExternal(c, next, b, 22);
+    try attachCommit(c, w, b);
+    const current = try retain(c, next, b);
+    defer _ = linux.close(current);
+    try rig.until(v, struct {
+        fn ready(viewer: *Viewer) bool {
+            return viewer.count(.commit) == 3;
+        }
+    }.ready);
+    try v.ack(2);
+    try viewerRoundtrip(&rig, v);
+    try rig.roundtrip(c);
+    try expectLease(old, true);
+    try v.ack(1);
+    try expectLease(old, false);
+    try v.ack(3);
+    v.close();
+    try expectLease(current, true);
+
+    const fresh = try rig.viewer();
+    try fresh.init();
+    try rig.synced(fresh);
+    try std.testing.expectEqual(1, fresh.count(.commit));
+    for (fresh.frames.items) |f| {
+        if (f.type == .commit) try std.testing.expectEqual(22, (try f.parse().commit.external()).id);
+    }
+    try attachCommit(c, w, 0);
+    try rig.roundtrip(c);
+    try expectLease(current, true); // unmapped but still being read
+    try fresh.ack(3);
+    try expectLease(current, false);
+    try waitRelease(&rig, c, b);
+    try std.testing.expectEqual(1, c.count(b, comptime op("wl_buffer", .event, "release")));
+    const retired = try retain(c, next, b);
+    defer _ = linux.close(retired);
+    try expectLease(retired, false);
+    try std.testing.expectEqual(0, rig.relay.external_leases.load(.monotonic));
+}
+
+test "session external: consume unsupported or duplicate lease fds, close a live lease on client disconnect" {
+    var rig: Rig = undefined;
+    try rig.startWithExternal(std.testing.allocator, .procfd, true);
+    defer rig.stop();
+    const c = try rig.connect();
+    const w = try openWindow(&rig, c);
+    const manager = try bind(c, w.registry, external_iface, 2);
+    const legacy = try bind(c, w.registry, external_iface, 1);
+    const shm_buffer = try makeBuffer(c, w, 0x10);
+    try attachCommit(c, w, shm_buffer);
+    const wrong = try retain(c, manager, shm_buffer);
+    defer _ = linux.close(wrong);
+    try expectLease(wrong, false);
+
+    const b = c.newId();
+    try makeExternal(c, manager, b, 7);
+    try attachCommit(c, w, b);
+    const unsupported = try retain(c, legacy, b);
+    defer _ = linux.close(unsupported);
+    try expectLease(unsupported, false);
+    const live = try retain(c, manager, b);
+    defer _ = linux.close(live);
+    const extra = try retain(c, manager, b);
+    defer _ = linux.close(extra);
+    try expectLease(extra, false);
+    try attachCommit(c, w, b); // extends the same busy period
+    try c.send(b, comptime op("wl_buffer", .request, "destroy"), &.{});
+    const stale = try retain(c, manager, b);
+    defer _ = linux.close(stale);
+    try expectLease(stale, false);
+    try c.send(manager, comptime op(external_iface, .request, "destroy"), &.{});
+    try rig.roundtrip(c);
+
+    // The Vulkan driver has destroyed its proxies, but the native surface
+    // remains mapped. Even a viewer that arrives now needs the last image.
+    const v = try rig.viewer();
+    try v.init();
+    try rig.synced(v);
+    try std.testing.expectEqual(1, v.count(.commit));
+    for (v.frames.items) |f| {
+        if (f.type != .commit) continue;
+        const commit = f.parse().commit;
+        try std.testing.expectEqual(7, (try commit.external()).id);
+        try v.ack(commit.serial);
+    }
+    try viewerRoundtrip(&rig, v);
+    try expectLease(live, true);
+    c.close();
+    try expectLease(live, false);
+}
+
+test "session repaint: only a mapped toplevel's complete copy, no scene reset" {
+    var rig: Rig = undefined;
+    try rig.start(std.testing.allocator);
+    defer rig.stop();
+    const c = try rig.connect();
+    const w = try openWindow(&rig, c);
+    var other = w;
+    other.surface = c.newId();
+    try c.send(w.compositor, comptime op("wl_compositor", .request, "create_surface"), &.{.{ .new_id = other.surface }});
+    try present(c, w, 0x10);
+    try present(c, other, 0x20);
+    try rig.roundtrip(c);
+    const v = try rig.viewer();
+    try v.init();
+    try rig.synced(v);
+    const mark = v.frames.items.len;
+    try v.call(.repaint, &(le(1) ++ le(other.surface))); // role-less
+    try v.call(.repaint, &(le(2) ++ le(w.surface))); // no such conn
+    try v.call(.repaint, &(le(1) ++ le(w.surface)));
+    try viewerRoundtrip(&rig, v);
+    try std.testing.expectEqual(1, v.count(.conn_open));
+    try std.testing.expect(v.findEvent(mark, .synced) == null);
+    try std.testing.expectEqual(3, v.count(.buffer) + v.count(.buffer_lz));
+    try expectWindowPixels(rig.gpa, v.frames.items[mark], w.surface, 0x10);
+}
+
+test "session repaint: serialize reads, promote an overtaking partial commit, retire it once" {
+    var rig: Rig = undefined;
+    try rig.startWithBuffers(std.testing.allocator, .procfd);
+    defer rig.stop();
+    const c = try rig.connect();
+    const w = try openWindow(&rig, c);
+    const release = comptime op("wl_buffer", .event, "release");
+    try present(c, w, 0x10);
+    const first = c.next_id - 1;
+    try rig.roundtrip(c);
+    const v = try rig.viewer();
+    try v.init();
+    try rig.synced(v);
+    const target = le(1) ++ le(w.surface);
+    try v.call(.repaint, &target);
+    try v.call(.repaint, &target);
+    try viewerRoundtrip(&rig, v);
+    try std.testing.expectEqual(1, v.count(.commit));
+    try v.ack(1);
+    // The ACK alone must flush the waiting repaint.
+    try rig.until(v, struct {
+        fn ready(viewer: *Viewer) bool {
+            return viewer.count(.commit) >= 2;
+        }
+    }.ready);
+    try std.testing.expectEqual(1, v.count(.handle_open));
+    try std.testing.expectEqual(0, c.count(first, release));
+
+    // The next request races a replacement. It needs full damage, and
+    // the old buffer must stay busy until its repaint has been read.
+    try v.call(.repaint, &target);
+    try viewerRoundtrip(&rig, v);
+    const second = try makeBuffer(c, w, 0x20);
+    const attach = comptime op("wl_surface", .request, "attach");
+    const commit = comptime op("wl_surface", .request, "commit");
+    try c.send(w.surface, attach, &.{ .{ .object = second }, .{ .int = 0 }, .{ .int = 0 } });
+    try c.send(w.surface, comptime op("wl_surface", .request, "damage_buffer"), &.{ .{ .int = 2 }, .{ .int = 1 }, .{ .int = 1 }, .{ .int = 1 } });
+    try c.send(w.surface, commit, &.{});
+    try rig.roundtrip(c);
+    try viewerRoundtrip(&rig, v);
+    try std.testing.expectEqual(3, v.count(.commit));
+    try std.testing.expectEqual(0, c.count(first, release));
+    try v.ack(1);
+    try waitRelease(&rig, c, first);
+    try v.ack(2);
+    try v.call(.repaint, &target); // no previous read outstanding
+    try viewerRoundtrip(&rig, v);
+    try std.testing.expectEqual(4, v.count(.commit));
+    try std.testing.expectEqual(2, v.count(.handle_open));
+    var n: usize = 0;
+    for (v.frames.items) |f| if (f.type == .commit) {
+        const notice = f.parse().commit;
+        const expected: u32 = if (n < 2) 1 else 2;
+        try std.testing.expectEqual(expected, notice.serial);
+        try std.testing.expectEqual(expected, (try notice.shm()).handle_id);
+        try std.testing.expectEqual(stream.Rect{ .x = 0, .y = 0, .w = 4, .h = 2 }, notice.rectAt(0));
+        n += 1;
+    };
+    try v.call(.repaint, &target); // this viewer goes before its ACK
+    try viewerRoundtrip(&rig, v);
+    v.close();
+    const b = try rig.viewer();
+    try b.init();
+    try rig.synced(b);
+    try std.testing.expectEqual(1, b.count(.commit));
+    try std.testing.expectEqual(0, c.count(second, release));
+    try c.send(w.surface, attach, &.{ .{ .object = 0 }, .{ .int = 0 }, .{ .int = 0 } });
+    try c.send(w.surface, commit, &.{});
+    try rig.roundtrip(c);
+    try b.call(.repaint, &target); // unmapped
+    try b.ack(2);
+    try b.ack(2);
+    try viewerRoundtrip(&rig, b);
+    try waitRelease(&rig, c, second);
+    try std.testing.expectEqual(1, b.count(.commit));
+    try std.testing.expectEqual(1, c.count(first, release));
+    try std.testing.expectEqual(1, c.count(second, release));
+}
+
+test "session handles: undamaged replacement changes ownership, NULL unmaps, reattach restores the full image" {
+    var rig: Rig = undefined;
+    try rig.startWithBuffers(std.testing.allocator, .procfd);
+    defer rig.stop();
+    const c = try rig.connect();
+    const w = try openWindow(&rig, c);
+    const release = comptime op("wl_buffer", .event, "release");
+    const attach = comptime op("wl_surface", .request, "attach");
+    const commit = comptime op("wl_surface", .request, "commit");
+    try present(c, w, 0x10);
+    const first = c.next_id - 1;
+    const second = try makeBuffer(c, w, 0x10);
+    try c.send(w.surface, attach, &.{ .{ .object = second }, .{ .int = 0 }, .{ .int = 0 } });
+    try c.send(w.surface, commit, &.{});
+    try c.send(w.surface, commit, &.{}); // no attach or damage, no third serial
+    try waitRelease(&rig, c, first);
+    try std.testing.expectEqual(0, c.count(second, release));
+    const a = try rig.viewer();
+    try a.init();
+    try rig.synced(a);
+    try std.testing.expectEqual(1, a.count(.commit));
+    for (a.frames.items) |f| if (f.type == .commit) {
+        const notice = f.parse().commit;
+        try std.testing.expectEqual(2, notice.serial);
+        try std.testing.expectEqual(2, (try notice.shm()).handle_id);
+        try a.ack(notice.serial);
+    };
+    try c.send(w.surface, attach, &.{ .{ .object = 0 }, .{ .int = 0 }, .{ .int = 0 } });
+    try c.send(w.surface, commit, &.{});
+    try waitRelease(&rig, c, second);
+    a.close();
+    try c.send(w.surface, attach, &.{ .{ .object = first }, .{ .int = 0 }, .{ .int = 0 } });
+    try c.send(w.surface, commit, &.{});
+    try rig.roundtrip(c);
+    const b = try rig.viewer();
+    try b.init();
+    try rig.synced(b);
+    try std.testing.expectEqual(1, b.count(.commit));
+    for (b.frames.items) |f| if (f.type == .commit) {
+        const notice = f.parse().commit;
+        try std.testing.expectEqual(3, notice.serial);
+        try std.testing.expectEqual(1, (try notice.shm()).handle_id);
+        try std.testing.expectEqual(stream.Rect{ .x = 0, .y = 0, .w = 4, .h = 2 }, notice.rectAt(0));
+    };
+    try std.testing.expectEqual(1, c.count(first, release));
+    try std.testing.expectEqual(1, c.count(second, release));
+}
+
+test "session handles: destroying a pending buffer unmaps the previous front only on commit" {
+    var rig: Rig = undefined;
+    try rig.startWithBuffers(std.testing.allocator, .procfd);
+    defer rig.stop();
+    const c = try rig.connect();
+    const w = try openWindow(&rig, c);
+    const release = comptime op("wl_buffer", .event, "release");
+    try present(c, w, 0x10);
+    const first = c.next_id - 1;
+    const second = try makeBuffer(c, w, 0x20);
+    try c.send(w.surface, comptime op("wl_surface", .request, "attach"), &.{ .{ .object = second }, .{ .int = 0 }, .{ .int = 0 } });
+    try c.send(second, comptime op("wl_buffer", .request, "destroy"), &.{});
+    try rig.roundtrip(c);
+
+    const before = try rig.viewer();
+    try before.init();
+    try rig.synced(before);
+    try std.testing.expectEqual(1, before.count(.commit));
+    try std.testing.expectEqual(0, c.count(first, release));
+    try before.ack(1);
+    try c.send(w.surface, comptime op("wl_surface", .request, "commit"), &.{});
+    try rig.roundtrip(c);
+    before.close();
+
+    const after = try rig.viewer();
+    try after.init();
+    try rig.synced(after);
+    try std.testing.expectEqual(0, after.count(.commit));
+    try waitRelease(&rig, c, first);
+    try std.testing.expectEqual(1, c.count(first, release));
+    try std.testing.expectEqual(0, c.count(second, release));
+}
+
+test "session copies: unmapping a parent or role-less surface frees only its own pixels" {
+    var rig: Rig = undefined;
+    try rig.start(std.testing.allocator);
+    defer rig.stop();
+    const c = try rig.connect();
+    const w = try openWindow(&rig, c);
+    const sub = try bind(c, w.registry, "wl_subcompositor", 1);
+    var child = w;
+    child.surface = c.newId();
+    var cursor = w;
+    cursor.surface = c.newId();
+    for ([_]u32{ child.surface, cursor.surface }) |id| {
+        try c.send(w.compositor, comptime op("wl_compositor", .request, "create_surface"), &.{.{ .new_id = id }});
+    }
+    try c.send(sub, comptime op("wl_subcompositor", .request, "get_subsurface"), &.{ .{ .new_id = c.newId() }, .{ .object = child.surface }, .{ .object = w.surface } });
+    try present(c, child, 0x10);
+    try present(c, w, 0x20);
+    try present(c, cursor, 0x30);
+    const attach = comptime op("wl_surface", .request, "attach");
+    const commit = comptime op("wl_surface", .request, "commit");
+    const pending = try makeBuffer(c, w, 0x40);
+    try c.send(w.surface, attach, &.{ .{ .object = pending }, .{ .int = 0 }, .{ .int = 0 } });
+    try c.send(pending, comptime op("wl_buffer", .request, "destroy"), &.{});
+    try c.send(cursor.surface, attach, &.{ .{ .object = 0 }, .{ .int = 0 }, .{ .int = 0 } });
+    try rig.roundtrip(c);
+    try rig.expectShadows(3);
+    try c.send(w.surface, commit, &.{});
+    try c.send(cursor.surface, commit, &.{});
+    try rig.roundtrip(c);
+    try rig.expectShadows(1);
+    const v = try rig.viewer();
+    try v.init();
+    try rig.synced(v);
+    try std.testing.expectEqual(1, v.count(.buffer) + v.count(.buffer_lz));
+    for (v.frames.items) |f| if (f.type == .buffer or f.type == .buffer_lz)
+        try expectWindowPixels(rig.gpa, f, child.surface, 0x10);
+}
+
+test "a remapped subsurface's first commit is whole, later damage stays small" {
+    try checkRemap(.procfd);
+    try checkRemap(.copy);
+}
+
+fn checkRemap(backend: @import("buffers.zig").Backend) !void {
+    var rig: Rig = undefined;
+    try rig.startWithBuffers(std.testing.allocator, backend);
+    defer rig.stop();
+    const c = try rig.connect();
+    const w = try openWindow(&rig, c);
+    const sub = try bind(c, w.registry, "wl_subcompositor", 1);
+    const child = c.newId();
+    try c.send(w.compositor, comptime op("wl_compositor", .request, "create_surface"), &.{.{ .new_id = child }});
+    const v = try rig.viewer();
+    try v.init();
+    try rig.synced(v);
+    var role: u32 = 0;
+    for (0..3) |i| {
+        if (i == 1) try c.send(role, comptime op("wl_subsurface", .request, "destroy"), &.{});
+        if (i < 2) {
+            role = c.newId();
+            try c.send(sub, comptime op("wl_subcompositor", .request, "get_subsurface"), &.{ .{ .new_id = role }, .{ .object = child }, .{ .object = w.surface } });
+        }
+        // A remap still needs pixels when the old shadow is identical.
+        const buffer = try makeBuffer(c, w, if (i == 2) 0x20 else 0x10);
+        try c.send(child, comptime op("wl_surface", .request, "attach"), &.{ .{ .object = buffer }, .{ .int = 0 }, .{ .int = 0 } });
+        try c.send(child, comptime op("wl_surface", .request, "damage_buffer"), &.{ .{ .int = 0 }, .{ .int = 0 }, .{ .int = 1 }, .{ .int = 1 } });
+        try c.send(child, comptime op("wl_surface", .request, "commit"), &.{});
+    }
+    try rig.until(v, struct {
+        fn ready(viewer: *Viewer) bool {
+            return viewer.count(.commit) + viewer.count(.buffer) >= 3;
+        }
+    }.ready);
+    try std.testing.expectEqual(3, v.count(if (backend == .copy) .buffer else .commit));
+    var n: usize = 0;
+    for (v.frames.items) |f| if (f.type == .commit) {
+        const notice = f.parse().commit;
+        try std.testing.expectEqual(child, notice.surface_id);
+        try std.testing.expectEqual(@as(i32, if (notice.serial == 3) 1 else 4), notice.rectAt(0).w);
+    } else if (f.type == .buffer) {
+        n += 1;
+        const pixels = f.parse().buffer;
+        try std.testing.expectEqual(child, pixels.surface_id);
+        try std.testing.expectEqual(@as(i32, if (n == 3) 1 else 4), pixels.rectAt(0).w);
+    };
+}
+
+test "session kwshm fallback: an equal-area resize and xdg role recreation each need a whole copy" {
+    std.testing.log_level = .err;
+    defer std.testing.log_level = .warn;
+    const fake = @import("kwshm.zig").fake;
+    var rig: Rig = undefined;
+    try rig.startWithBuffers(std.testing.allocator, .{ .kwshm = 1 });
+    defer rig.stop();
+    const c = try rig.connect();
+    const w = try openWindow(&rig, c);
+    const v = try rig.viewer();
+    try v.init();
+    try rig.synced(v);
+    fake.failNext(.INVAL);
+    try present(c, w, 0x10);
+    try waitRelease(&rig, c, c.next_id - 1);
+
+    // Identical bytes seen as 2×4 instead of 4×2.
+    fake.failNext(.INVAL);
+    const tall = try makeSizedBuffer(c, w, 0x10, 2, 4);
+    for (0..2) |i| {
+        if (i == 1) {
+            try waitRelease(&rig, c, tall);
+            try c.send(w.toplevel, comptime op("xdg_toplevel", .request, "destroy"), &.{});
+            try c.send(w.xdg_surface, comptime op("xdg_surface", .request, "get_toplevel"), &.{.{ .new_id = c.newId() }});
+            try c.send(w.surface, comptime op("wl_surface", .request, "commit"), &.{});
+            try rig.roundtrip(c);
+            const cfg = c.last(w.xdg_surface, comptime op("xdg_surface", .event, "configure")) orelse return error.NoConfigure;
+            try c.send(w.xdg_surface, comptime op("xdg_surface", .request, "ack_configure"), &.{.{ .uint = std.mem.readInt(u32, cfg.body[0..4], .little) }});
+        }
+        try c.send(w.surface, comptime op("wl_surface", .request, "attach"), &.{ .{ .object = tall }, .{ .int = 0 }, .{ .int = 0 } });
+        try c.send(w.surface, comptime op("wl_surface", .request, "commit"), &.{});
+    }
+    try rig.until(v, struct {
+        fn ready(viewer: *Viewer) bool {
+            return viewer.count(.buffer) >= 3;
+        }
+    }.ready);
+    var n: usize = 0;
+    for (v.frames.items) |f| if (f.type == .buffer) {
+        const b = f.parse().buffer;
+        try std.testing.expectEqual(stream.Rect{ .x = 0, .y = 0, .w = if (n == 0) 4 else 2, .h = if (n == 0) 2 else 4 }, b.rectAt(0));
+        try std.testing.expectEqual(32, b.pixels.len);
+        n += 1;
+    };
+    try std.testing.expectEqual(3, n);
+    try std.testing.expectEqual(0, fake.live());
+}
+
+test "a session copies only unexportable kwshm buffers and replays them after a shared front" {
+    std.testing.log_level = .err; // the relay warns about the refused export
+    defer std.testing.log_level = .warn;
+    const gpa = std.testing.allocator;
+    const fake = @import("kwshm.zig").fake;
+    var rig: Rig = undefined;
+    try rig.startWithBuffers(gpa, .{ .kwshm = 1 });
+    defer rig.stop();
+    const c = try rig.connect();
+    const w = try openWindow(&rig, c);
+    fake.failNext(.INVAL); // e.g. a regular file outside tmpfs
+    try present(c, w, 0x20);
+    const file = c.next_id - 1;
+    try waitRelease(&rig, c, file);
+    try std.testing.expectEqual(0, fake.live());
+    const a = try rig.viewer();
+    try a.init();
+    try rig.synced(a);
+    try expectReplay(gpa, a, 1, 1, w, 0x20);
+    try present(c, w, 0x30);
+    const shared = c.next_id - 1;
+    try rig.until(a, struct {
+        fn ready(v: *Viewer) bool {
+            return v.count(.commit) == 1;
+        }
+    }.ready);
+    try std.testing.expectEqual(1, fake.live());
+    try a.ack(1);
+    try c.send(w.surface, comptime op("wl_surface", .request, "attach"), &.{ .{ .object = file }, .{ .int = 0 }, .{ .int = 0 } });
+    try c.send(w.surface, comptime op("wl_surface", .request, "damage_buffer"), &.{ .{ .int = 1 }, .{ .int = 0 }, .{ .int = 1 }, .{ .int = 1 } });
+    try c.send(w.surface, comptime op("wl_surface", .request, "commit"), &.{});
+    try waitRelease(&rig, c, shared);
+    a.close();
+    const b = try rig.viewer();
+    try b.init();
+    try rig.synced(b);
+    try std.testing.expectEqual(0, b.count(.commit));
+    try std.testing.expectEqual(1, b.count(.buffer) + b.count(.buffer_lz));
+    for (b.frames.items) |f| if (f.type == .buffer or f.type == .buffer_lz)
+        try expectWindowPixels(gpa, f, w.surface, 0x20);
+    try rig.expectShadows(1);
+    try c.send(w.surface, comptime op("wl_surface", .request, "attach"), &.{ .{ .object = 0 }, .{ .int = 0 }, .{ .int = 0 } });
+    try c.send(w.surface, comptime op("wl_surface", .request, "commit"), &.{});
+    try rig.roundtrip(c);
+    try rig.expectShadows(0);
+}
+
+test "session handles: a viewer that never ACKs cannot pin an endless backlog" {
+    var rig: Rig = undefined;
+    try rig.startWithBuffers(std.testing.allocator, .procfd);
+    defer rig.stop();
+    const c = try rig.connect();
+    const w = try openWindow(&rig, c);
+    try present(c, w, 0x10);
+    try rig.roundtrip(c);
+    const a = try rig.viewer();
+    try a.init();
+    try rig.synced(a);
+    for (0..65) |_| {
+        for (0..64) |_| {
+            try c.send(w.surface, comptime op("wl_surface", .request, "damage_buffer"), &.{ .{ .int = 0 }, .{ .int = 0 }, .{ .int = 1 }, .{ .int = 1 } });
+            try c.send(w.surface, comptime op("wl_surface", .request, "commit"), &.{});
+        }
+        try rig.roundtrip(c);
+    }
+    try rig.until(a, struct {
+        fn pred(viewer: *Viewer) bool {
+            return viewer.eof;
+        }
+    }.pred);
+    a.close();
+    try std.testing.expectEqual(4097, a.count(.commit));
+    const b = try rig.viewer();
+    try b.init();
+    try rig.synced(b);
+    try std.testing.expectEqual(1, b.count(.commit));
+    try rig.roundtrip(c);
+}
+
+test "session handles: retain front across ACK and detach, release replaced buffers only after reads" {
+    var rig: Rig = undefined;
+    try rig.startWithBuffers(std.testing.allocator, .procfd);
+    defer rig.stop();
+    const c = try rig.connect();
+    const w = try openWindow(&rig, c);
+    const release = comptime op("wl_buffer", .event, "release");
+    try present(c, w, 0x10);
+    const first = c.next_id - 1;
+    try rig.roundtrip(c);
+
+    const a = try rig.viewer();
+    try a.init();
+    try rig.synced(a);
+    try std.testing.expectEqual(1, a.count(.handle_open));
+    try std.testing.expectEqual(1, a.count(.commit));
+    try std.testing.expectEqual(0, a.count(.buffer) + a.count(.buffer_lz));
+    try a.ack(1);
+    try a.ack(1);
+    try a.ack(2); // a future serial does not end a read
+    try rig.idle(50);
+    try std.testing.expectEqual(0, c.count(first, release));
+
+    try present(c, w, 0x20);
+    const second = c.next_id - 1;
+    try present(c, w, 0x30);
+    const third = c.next_id - 1;
+    try rig.roundtrip(c);
+    try rig.idle(100);
+    try std.testing.expectEqual(1, c.count(first, release));
+    try std.testing.expectEqual(0, c.count(second, release));
+    try std.testing.expectEqual(0, c.count(third, release));
+    // Detaching finishes the outstanding read of the replaced buffer.
+    a.close();
+    try rig.idle(100);
+    try std.testing.expectEqual(1, c.count(second, release));
+    try std.testing.expectEqual(0, c.count(third, release));
+
+    // Only one dirty pixel on the latest frame. Replay the whole buffer
+    // from its still-live handle, even after wl_buffer.destroy.
+    try c.send(w.surface, comptime op("wl_surface", .request, "damage_buffer"), &.{ .{ .int = 2 }, .{ .int = 1 }, .{ .int = 1 }, .{ .int = 1 } });
+    try c.send(w.surface, comptime op("wl_surface", .request, "commit"), &.{});
+    try c.send(third, comptime op("wl_buffer", .request, "destroy"), &.{});
+    try rig.roundtrip(c);
+    const b = try rig.viewer();
+    try b.init();
+    try rig.synced(b);
+    try std.testing.expectEqual(1, b.count(.commit));
+    var found = false;
+    for (b.frames.items) |f| switch (f.parse()) {
+        .handle_open => |h| if (h.handle_id == 3) {
+            found = true;
+        },
+        .commit => |commit| {
+            try std.testing.expect(found);
+            try std.testing.expectEqual(3, (try commit.shm()).handle_id);
+            try std.testing.expectEqual(4, commit.serial);
+            try std.testing.expectEqual(stream.Rect{ .x = 0, .y = 0, .w = 4, .h = 2 }, commit.rectAt(0));
+            try b.ack(commit.serial);
+        },
+        else => {},
+    };
+    try c.send(w.surface, comptime op("wl_surface", .request, "attach"), &.{ .{ .object = 0 }, .{ .int = 0 }, .{ .int = 0 } });
+    try c.send(w.surface, comptime op("wl_surface", .request, "commit"), &.{});
+    try rig.until(b, struct {
+        fn ready(v: *Viewer) bool {
+            return v.count(.handle_close) == 1;
+        }
+    }.ready);
+    try std.testing.expectEqual(0, c.count(third, release));
+}
+
+test "session: follow a high refresh display, bound the rate and reset on viewer change" {
+    var rig: Rig = undefined;
+    try rig.start(std.testing.allocator);
+    defer rig.stop();
+    const a = try rig.viewer();
+    try a.init();
+    try rig.synced(a);
+    const Ctx = struct { s: *Session, ns: u32 };
+    const Sample = struct { ns: u32, want: u32 };
+    for ([_]Sample{
+        .{ .ns = 8_333_333, .want = 8_333_333 },
+        .{ .ns = 1, .want = 4_166_667 },
+        .{ .ns = 999_999_999, .want = 41_666_667 },
+    }) |r| {
+        try a.call(.set_refresh, &le(r.ns));
+        try rig.until(Ctx{ .s = rig.session, .ns = r.want }, struct {
+            fn pred(x: Ctx) bool {
+                x.s.mutex.lockUncancelable(x.s.io);
+                defer x.s.mutex.unlock(x.s.io);
+                return x.s.period_ns == x.ns;
+            }
+        }.pred);
+    }
+    // Trailing age (including 0) marks a display tick. Suspending
+    // stops viewer ticks, leaving only the idle timer.
+    const Display = struct {
+        fn active(s: *Session) bool {
+            s.mutex.lockUncancelable(s.io);
+            defer s.mutex.unlock(s.io);
+            return s.viewer_tick_ns != null and s.period_ns == 8_333_333;
+        }
+        fn idle(s: *Session) bool {
+            s.mutex.lockUncancelable(s.io);
+            defer s.mutex.unlock(s.io);
+            return s.comp.suspended and s.period_ns == 16_666_667 and s.viewer_tick_ns == null;
+        }
+    };
+    try a.call(.set_refresh, &(le(8_333_333) ++ le(0)));
+    try rig.until(rig.session, Display.active);
+    try a.call(.set_suspended, &le(1));
+    try a.call(.set_refresh, &(le(16_666_667) ++ le(1200)));
+    try rig.until(rig.session, Display.idle);
+    try a.call(.set_suspended, &le(0));
+    try a.call(.set_refresh, &(le(8_333_333) ++ le(1200)));
+    try rig.until(rig.session, Display.active);
+    a.close();
+    const b = try rig.viewer();
+    try b.init();
+    try rig.synced(b);
+    rig.session.mutex.lockUncancelable(rig.session.io);
+    defer rig.session.mutex.unlock(rig.session.io);
+    try std.testing.expectEqual(16_666_667, rig.session.period_ns);
+    try std.testing.expectEqual(null, rig.session.viewer_tick_ns);
 }

@@ -116,14 +116,16 @@ any of them (update this list when it does).
   virgl context). `--dmabuf virtgpu:@fake` is a test-only stand-in device,
   never in the usage text.
 - External buffers (`wland_external_buffer_manager_v1`, our own protocol:
-  a wl_buffer from a u64 id, no fd) are offered only when the relay sent
+  a wl_buffer from a u64 id) are offered only when the relay sent
   FEATURE external_buffer (`wlandr --external-buffers`) AND the embedder
   resolves them (`GpuSource.resolveExternal`; `wland_set_gpu_source` is a
   mask, bit 0 virtgpu, bit 1 external, external off unless set) — the
   global's presence is the client's capability signal, so a bind while off
   is refused. The client's claims (format, sides ≤ 16384, flags) are held
   to `stream.ExternalRef` rules in the core, the relay and the engine;
-  the relay holds nothing for an id (no device, no fence wait); COMMITs of
+  the relay uses no device or fence wait. Only an explicitly enabled
+  session offers v2. Its optional retain fd stays local and is held by
+  the pending COMMITs through buffer destruction. COMMITs of
   kind 3 ride the conn's serial space and ACK ledger like virtgpu's, and
   are the same content kind as virtgpu's for the full-rect rule.
 - A surface's full-buffer damage rect follows the dims AND the kind

@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Pooya Parsa <pooya@pi0.io>
 // SPDX-License-Identifier: MPL-2.0
 
-//! Handle backend: ships no pixels. Each committed wl_buffer gets ONE buffer
+//! Handle backend: each exportable wl_buffer gets ONE buffer
 //! handle — shared memory the engine reads in place — opened lazily just
 //! before the buffer's first COMMIT notice and covering
 //! `[page_floor(offset), offset + stride*height)` of its pool fd. COMMIT
@@ -27,6 +27,7 @@ const stream = @import("core").stream;
 const shm = @import("shm.zig");
 const buffers = @import("buffers.zig");
 const kwshm = @import("kwshm.zig");
+const copy = @import("copy_backend.zig");
 
 /// How handles are made; relay-global, chosen at startup.
 pub const Exporter = union(enum) {
@@ -104,8 +105,10 @@ pub const Conn = struct {
     exporter: Exporter,
     /// relay-wide: handle ids are never reused within a run
     next_handle_id: *std.atomic.Value(u32),
-    /// live wl_buffer id → its handle id; 0 = the export failed (the buffer
-    /// stays unpresentable for its life — no retry per commit)
+    /// Session mode can also show pools that aren't shmem, e.g. a
+    /// wl_shm client using a temporary file on a disk-backed filesystem.
+    fallback: ?copy.Conn = null,
+    /// live wl_buffer id → its handle id; 0 = export failed (no retry)
     by_buffer: std.AutoHashMapUnmanaged(u32, u32) = .empty,
     /// every handle whose backing we hold, by handle id
     handles: std.AutoHashMapUnmanaged(u32, Handle) = .empty,
@@ -120,6 +123,7 @@ pub const Conn = struct {
     /// Conn teardown: every backing goes, no HANDLE_CLOSE (the conn or link
     /// is ending; the engine closes the conn's handles itself).
     pub fn deinit(self: *Conn) void {
+        if (self.fallback) |*f| f.deinit();
         var it = self.handles.valueIterator();
         while (it.next()) |h| self.exporter.release(h.backing);
         self.flushed();
@@ -137,14 +141,11 @@ pub const Conn = struct {
     pub fn poolResized(self: *Conn, pool: *shm.Pool, batch: *stream.Batch) !void {
         // open handles never change (fixed size); a buffer's bytes never
         // move, and buffers past the old end get their handle at first commit
-        _ = self;
-        _ = pool;
-        _ = batch;
+        if (pool.data.len != 0) try self.fallback.?.poolResized(pool, batch);
     }
 
     pub fn surfaceDestroyed(self: *Conn, surface_id: u32) void {
-        _ = self;
-        _ = surface_id;
+        if (self.fallback) |*f| f.surfaceDestroyed(surface_id);
     }
 
     pub fn commit(self: *Conn, c: buffers.Commit, batch: *stream.Batch) !buffers.Settle {
@@ -158,7 +159,20 @@ pub const Conn = struct {
             gop.value_ptr.* = try self.open(c, start, batch);
         }
         const handle_id = gop.value_ptr.*;
-        if (handle_id == 0) return .unshown;
+        if (handle_id == 0) {
+            const f = if (self.fallback) |*f| f else return .unshown;
+            if (b.pool.data.len == 0) b.pool.map() catch return .unshown;
+            // A shared front has no pixel shadow. Seed a complete
+            // image on the first copy, even for one-pixel damage.
+            if (f.shadows.contains(c.surface_id)) return f.commit(c, batch);
+            var full = c;
+            full.damage = &.{.{ .x = 0, .y = 0, .w = @intCast(b.width), .h = @intCast(b.height) }};
+            full.resized = true;
+            return f.commit(full, batch);
+        }
+        // A handle replaces any fallback shadow, including for a
+        // same-size buffer with identical pixels.
+        self.surfaceDestroyed(c.surface_id);
 
         const serial = c.serial; // the conn's serial space (relay.zig)
         try batch.shmCommit(self.gpa, c.conn_id, c.surface_id, serial, .{
@@ -179,7 +193,7 @@ pub const Conn = struct {
         const b = c.buffer;
         const len = @as(u64, b.offset) + @as(u64, b.stride) * b.height - start;
         const ex = self.exporter.exportRange(b.pool.fd, start, len) catch |err| {
-            std.log.warn("conn {d}: buffer {d}: {t} handle for [{d}, +{d}) failed: {t}; it will not be shown", .{ self.conn_id, c.buffer_id, self.exporter, start, len, err });
+            std.log.warn("conn {d}: buffer {d}: {t} handle for [{d}, +{d}) failed: {t}; {s}", .{ self.conn_id, c.buffer_id, self.exporter, start, len, err, if (self.fallback != null) "trying copy" else "it will not be shown" });
             return 0;
         };
         const handle_id = self.next_handle_id.fetchAdd(1, .monotonic);

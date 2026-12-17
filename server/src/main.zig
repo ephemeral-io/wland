@@ -99,15 +99,15 @@ const usage_link =
     \\                   to the page ahead of the link's COMMIT on its own (unkernel: one channel)
     \\  --external-buffers  offer wland_external_buffer_manager_v1 (default: off, not advertised):
     \\                   wl_buffers named by an opaque id the page resolves to an image (COMMIT kind
-    \\                   external, released on the page's ACK; no fd, no pixels). Advertised only by
-    \\                   a page that resolves them; any --buffers and --dmabuf mode
+    \\                   external). Passthrough offers v1. Session mode requires --link, offers
+    \\                   v2 (optional retain fd) and needs a resolver for every viewer
     \\  --profile MODE   who runs the compositor (default passthrough):
     \\                   passthrough  the engine (the page's wasm core); apps go when its link does
     \\                   session      this relay: apps outlive links, the engine is a viewer that
     \\                                is sent the scene and sends input (one at a time, the newest
-    \\                                takes over). Needs --buffers copy and --dmabuf off or readback;
-    \\                                not with --link-on-demand or --external-buffers
-    ++ (if (build_options.session) "\n" else "\n                                (left out of this build: -Dsession=false)\n") ++
+    \\                                takes over). --link can use handles and GPU buffers when
+    \\                                every viewer can resolve them. No --link-on-demand
+++ (if (build_options.session) "\n" else "\n                                (left out of this build: -Dsession=false)\n") ++
     \\  --xwayland MODE  X11 apps through xwayland-satellite, started with the first X client:
     \\
 ;
@@ -156,7 +156,7 @@ const features = blk: {
     // bridge); --xwayland; --link-on-demand (with --link-timeout);
     // --profile session (-Dsession=false builds lack it);
     // --external-buffers; --lodpi; --xwayland-display
-    break :blk f ++ " no-fence-wait selection_cache xwayland link-on-demand" ++ (if (build_options.session) " profile:session" else "") ++ " external-buffers lodpi xwayland-display";
+    break :blk f ++ " no-fence-wait selection_cache xwayland link-on-demand" ++ (if (build_options.session) " profile:session session-buffers" else "") ++ " external-buffers lodpi xwayland-display";
 };
 const version_text = "wlandr " ++ build_options.version ++ "\nfeatures: " ++ features ++ "\n";
 
@@ -343,27 +343,17 @@ fn parseArgs(args: anytype, out: anytype) !Options {
         return error.SessionNotBuilt;
     }
     if (o.profile == .session) {
-        // v1 of the session host: pixels are BUFFER frames it keeps a copy
-        // of (STREAM.md "Profiles"); handles and GPU resources are not
-        if (o.buffer_mode != .copy) {
-            out.print("--profile session needs --buffers copy (not {t})\n\n" ++ usage, .{o.buffer_mode});
-            return error.SessionNeedsCopy;
+        // A session starts accepting clients before any viewer can report
+        // its capabilities. Only a --link embedder can promise resolvers.
+        if (o.link_spec == null and (o.external_buffers or (o.dmabuf != null and o.dmabuf.?.tag == .virtgpu))) {
+            out.print("session GPU buffers need --link\n\n" ++ usage, .{});
+            return error.SessionGpuNeedsLink;
         }
-        if (o.dmabuf) |d| if (d.tag != .readback) {
-            out.print("--profile session takes --dmabuf readback only (not {t})\n\n" ++ usage, .{d.tag});
-            return error.SessionNeedsReadback;
-        };
         if (o.on_demand) {
             // apps never wait for a link in session (the compositor is
             // here), so nothing would ever ask for the dial
             out.print("--profile session does not take --link-on-demand: apps never wait for a link there\n\n" ++ usage, .{});
             return error.SessionNotOnDemand;
-        }
-        if (o.external_buffers) {
-            // the session host keeps a copy of every surface's pixels for
-            // the next viewer; an external buffer has none to keep
-            out.print("--profile session does not take --external-buffers (a session keeps pixels; an external buffer has none)\n\n" ++ usage, .{});
-            return error.SessionNoExternalBuffers;
         }
     }
     if (o.xwayland_display != null) {
@@ -984,7 +974,7 @@ test "arguments are validated whole, whatever their order, before anything is op
         try std.testing.expectEqual(@as(u32, 750), t.link_timeout_ms);
         try std.testing.expect(!(try tryArgs(&.{ "--link", "unix:/run/l" })).on_demand);
     }
-    // --profile session: the copy backend, dmabuf off or readback, no on-demand dial
+    // --profile session: handles and GPU buffers over --link, no on-demand dial
     try std.testing.expectEqual(Profile.passthrough, (try tryArgs(&.{ "--link", "fd:3" })).profile);
     try std.testing.expectEqual(Profile.passthrough, (try tryArgs(&.{ "--link", "fd:3", "--profile", "passthrough", "--buffers", "kwshm" })).profile);
     try std.testing.expectError(error.BadProfile, tryArgs(&.{ "--link", "fd:3", "--profile", "local" }));
@@ -992,12 +982,14 @@ test "arguments are validated whole, whatever their order, before anything is op
     if (build_options.session) {
         try std.testing.expectEqual(Profile.session, (try tryArgs(&.{ "--link", "fd:3", "--profile", "session" })).profile);
         try std.testing.expectEqual(Profile.session, (try tryArgs(&.{ "--profile", "session", "--link", "unix:/x", "--dmabuf", "readback" })).profile);
-        try std.testing.expectError(error.SessionNeedsCopy, tryArgs(&.{ "--link", "fd:3", "--buffers", "procfd", "--profile", "session" }));
-        try std.testing.expectError(error.SessionNeedsCopy, tryArgs(&.{ "--profile", "session", "--link", "vsock:2:1", "--buffers", "kwshm" }));
-        try std.testing.expectError(error.SessionNeedsReadback, tryArgs(&.{ "--profile", "session", "--link", "fd:3", "--dmabuf", "virtgpu" }));
+        try std.testing.expectEqual(Profile.session, (try tryArgs(&.{ "--link", "fd:3", "--buffers", "procfd", "--profile", "session" })).profile);
+        try std.testing.expectEqual(Profile.session, (try tryArgs(&.{ "--profile", "session", "--link", "vsock:2:1", "--buffers", "kwshm" })).profile);
+        try std.testing.expectEqual(Profile.session, (try tryArgs(&.{ "--profile", "session", "--link", "fd:3", "--dmabuf", "virtgpu" })).profile);
         try std.testing.expectError(error.SessionNotOnDemand, tryArgs(&.{ "--profile", "session", "--link", "unix:/x", "--link-on-demand" }));
-        try std.testing.expectError(error.SessionNoExternalBuffers, tryArgs(&.{ "--profile", "session", "--link", "fd:3", "--external-buffers" }));
-        try std.testing.expectError(error.SessionNoExternalBuffers, tryArgs(&.{ "--external-buffers", "--profile", "session", "--link", "fd:3", "--dmabuf", "readback" }));
+        try std.testing.expectEqual(Profile.session, (try tryArgs(&.{ "--profile", "session", "--link", "fd:3", "--external-buffers" })).profile);
+        try std.testing.expectEqual(Profile.session, (try tryArgs(&.{ "--external-buffers", "--profile", "session", "--link", "fd:3", "--dmabuf", "readback" })).profile);
+        try std.testing.expectError(if (build_options.http) error.SessionGpuNeedsLink else error.MissingLink, tryArgs(&.{ "--profile", "session", "--external-buffers" }));
+        try std.testing.expectError(if (build_options.http) error.SessionGpuNeedsLink else error.MissingLink, tryArgs(&.{ "--profile", "session", "--dmabuf", "virtgpu" }));
         if (build_options.http) try std.testing.expectEqual(Profile.session, (try tryArgs(&.{ "--profile", "session", "--port", "0" })).profile);
     } else {
         // -Dsession=false: the flag is known, the profile is not there

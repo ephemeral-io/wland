@@ -124,9 +124,12 @@ export fn wland_version() u32 {
 /// fractional preferred scale (round(dpr × 120)) for wp_fractional_scale;
 /// decorations = 1 when the embedder draws window frames (toplevels that
 /// ask through xdg-decoration are configured server_side), 0 = never.
-export fn wland_init(scale: i32, scale_120: i32, decorations: u32) void {
+/// The fourth word (keymap_follows) is used only on session links.
+/// no_trace = 1 skips the request trace. Omitted words default to zero.
+export fn wland_init(scale: i32, scale_120: i32, decorations: u32, _: u32, no_trace: u32) void {
     if (compositor_live) compositor.deinit();
     compositor = .init(gpa, null, sendWire, log);
+    compositor.log_requests = no_trace != 1;
     compositor_live = true;
     compositor.fdmsg_fn = sendFdMsg;
     compositor.srvobj_fn = sendSrvObj;

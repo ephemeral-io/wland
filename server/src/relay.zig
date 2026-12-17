@@ -23,8 +23,9 @@
 //! Locking. A conn's interception state — pools, buffers and their release
 //! ledger, surfaces, the backend's handles — belongs to its app thread alone
 //! and is never locked (virtgpu's GEM-handle counts are relay-wide and lock
-//! inside virtgpu.Importer). The engine's ACKs (handle backends, virtgpu
-//! dmabufs, external buffers) arrive on the link thread, which does not touch that state: it appends the serial to the
+//! inside virtgpu.Importer). ACKs (handle backends, virtgpu dmabufs,
+//! external buffers) come from the link thread or an idle session link's
+//! direct dispatch. Neither touches that state. Each appends the serial to the
 //! conn's AppLink queue (`ack_mutex`, held only for the append/swap) and
 //! signals the conn's eventfd; the app thread, polling the app socket and
 //! that eventfd, takes the queue and settles the ACKs itself. So every
@@ -67,6 +68,11 @@ pub const Relay = struct {
     /// offer the global — only if its embedder resolves such ids). Any
     /// buffer and dmabuf backend; fixed for the relay's life.
     external: bool = false,
+    /// Each v2 lease belongs to one app thread. Cap descriptors relay-wide.
+    external_leases: std.atomic.Value(u32) = .init(0),
+    /// The session host keeps a reference to the current buffer. An
+    /// attach can change that reference even if no pixels changed.
+    retain_fronts: bool = false,
     /// Handle backends: handle ids are never reused within a run (≥ 1).
     next_handle_id: std.atomic.Value(u32) = .init(1),
     /// `--link-on-demand` (main.zig): the link is dialed for waiting apps.
@@ -144,6 +150,31 @@ pub const Relay = struct {
         const last = app.refs == 0;
         relay.mutex.unlock(relay.io);
         if (last) app.destroy(relay.io, relay.gpa);
+    }
+
+    /// The in-process session calls this only with the link reader idle
+    /// and no queued messages. Take a single small event or ACK directly.
+    /// On false, send the entire batch through the normal link thread.
+    pub fn tryDispatch(relay: *Relay, batch: []const u8) bool {
+        if (batch.len > stream.wire_overhead + AppLink.max_direct) return false;
+        const p = stream.parseNext(batch) catch return false;
+        if (p.consumed != batch.len or !relay.mutex.tryLock()) return false;
+        defer relay.mutex.unlock(relay.io);
+        switch (p.frame) {
+            .wire => |w| {
+                const app = relay.conns.get(w.conn_id) orelse return true;
+                if (!app.write_mutex.tryLock()) return false;
+                defer app.write_mutex.unlock(relay.io);
+                if (app.output == null) return false;
+                app.sendSession(relay.io, w.bytes, null) catch {};
+            },
+            .ack => |a| {
+                const app = relay.conns.get(a.conn_id) orelse return true;
+                if (!app.pushAck(relay.io, relay.gpa, a.serial, .try_lock)) return false;
+            },
+            else => return false,
+        }
+        return true;
     }
 };
 
@@ -231,6 +262,67 @@ fn srvObjKey(conn_id: u32, object_id: u32) u64 {
     return (@as(u64, conn_id) << 32) | object_id;
 }
 
+/// A full app socket must not hold up the session's one link reader:
+/// it also delivers releases and frame callbacks to every other app.
+/// Normally a send succeeds in one call and allocates nothing. Only
+/// unsent suffixes live here, under write_mutex. The app thread drains
+/// them when its socket becomes writable. Stop just this client if it
+/// continues making requests faster than it can consume the replies.
+const SessionOutput = struct {
+    const max_bytes = 1024 * 1024;
+    const max_fds = 16;
+    const File = struct { at: usize, fd: i32 };
+
+    gpa: std.mem.Allocator,
+    bytes: std.ArrayList(u8) = .empty,
+    start: usize = 0,
+    files: std.ArrayList(File) = .empty,
+    pending: std.atomic.Value(bool) = .init(false),
+
+    fn deinit(self: *SessionOutput) void {
+        for (self.files.items) |file| _ = linux.close(file.fd);
+        self.files.deinit(self.gpa);
+        self.bytes.deinit(self.gpa);
+    }
+
+    /// Duplicate the caller's fd only if its first byte has yet to go
+    /// out. Its position must survive partial sends and compaction.
+    fn append(self: *SessionOutput, bytes: []const u8, fd: ?i32) !void {
+        const len = self.bytes.items.len - self.start;
+        if (bytes.len > max_bytes - len or (fd != null and self.files.items.len == max_fds))
+            return error.Full;
+        if (self.start != 0 and self.bytes.items.len + bytes.len > max_bytes) {
+            std.mem.copyForwards(u8, self.bytes.items[0..len], self.bytes.items[self.start..]);
+            self.bytes.items.len = len;
+            for (self.files.items) |*file| file.at -= self.start;
+            self.start = 0;
+        }
+        try self.bytes.ensureUnusedCapacity(self.gpa, bytes.len);
+        if (fd) |file| {
+            try self.files.ensureUnusedCapacity(self.gpa, 1);
+            const copy = linux.fcntl(file, linux.F.DUPFD_CLOEXEC, 0);
+            if (linux.errno(copy) != .SUCCESS) return error.DupFailed;
+            self.files.appendAssumeCapacity(.{ .at = self.bytes.items.len, .fd = @intCast(copy) });
+        }
+        self.bytes.appendSliceAssumeCapacity(bytes);
+    }
+
+    fn drain(self: *SessionOutput, sock: i32) !void {
+        while (self.start < self.bytes.items.len) {
+            const files = self.files.items;
+            const next: usize = @intFromBool(files.len > 0 and files[0].at == self.start);
+            const end = if (next < files.len) files[next].at else self.bytes.items.len;
+            const sent = try shm.sendSome(sock, self.bytes.items[self.start..end], if (next == 1) files[0].fd else null, true);
+            if (sent == 0) return;
+            if (next == 1) _ = linux.close(self.files.orderedRemove(0).fd);
+            self.start += sent;
+        }
+        self.bytes.clearRetainingCapacity();
+        self.start = 0;
+        self.pending.store(false, .release);
+    }
+};
+
 /// The write side of one app socket, shared by the app's own thread
 /// (wl_buffer.release, frame callbacks) and the link thread (events,
 /// keymap/pipe fd sends), so every write goes through `write_mutex` — one
@@ -238,13 +330,16 @@ fn srvObjKey(conn_id: u32, object_id: u32) u64 {
 /// Refcounted under relay.mutex: the app thread holds one reference, the
 /// link thread takes one around each write; the last one closes the socket.
 const AppLink = struct {
+    const max_direct = 256;
+
     stream: Io.net.Stream,
     write_mutex: Io.Mutex = .init,
+    output: ?SessionOutput = null,
     refs: u32 = 1,
     /// ACK serials the link thread hands to this conn's app thread (see the
     /// file comment). `ack_fd` is an eventfd the app thread polls beside the
-    /// app socket; -1 when this relay sends no COMMIT (copy buffers, no
-    /// virtgpu dmabufs, no external buffers): nothing is ever ACKed.
+    /// app socket. In sessions the same eventfd also wakes the app
+    /// thread when output is queued. -1 for copy-only passthrough.
     ack_mutex: Io.Mutex = .init,
     acks: std.ArrayList(u32) = .empty,
     ack_fd: i32 = -1,
@@ -263,23 +358,49 @@ const AppLink = struct {
         self.created.append(gpa, c) catch std.log.err("dmabuf: out of memory, buffer {d} will not be shown", .{c.buffer_id});
     }
 
-    /// Link thread: queue an ACK for the app thread and wake it.
-    fn pushAck(self: *AppLink, io: Io, gpa: std.mem.Allocator, serial: u32) void {
-        if (self.ack_fd < 0) return; // no COMMIT was ever sent: an unknown serial
-        self.ack_mutex.lockUncancelable(io);
+    /// Queue an ACK for the app thread and wake it. An idle session
+    /// defers a contended queue to the link thread.
+    fn pushAck(self: *AppLink, io: Io, gpa: std.mem.Allocator, serial: u32, mode: enum { try_lock, wait }) bool {
+        if (self.ack_fd < 0) return true; // no COMMIT was ever sent: an unknown serial
+        switch (mode) {
+            .wait => self.ack_mutex.lockUncancelable(io),
+            .try_lock => if (!self.ack_mutex.tryLock()) return false,
+        }
         const queued = self.acks.append(gpa, serial);
         self.ack_mutex.unlock(io);
         queued catch {
             std.log.err("ack queue: out of memory, ACK {d} lost", .{serial});
-            return;
+            return true;
         };
+        self.wake();
+        return true;
+    }
+
+    fn wake(self: *AppLink) void {
         const one: u64 = 1;
-        _ = linux.write(self.ack_fd, std.mem.asBytes(&one), @sizeOf(u64));
+        while (linux.errno(linux.write(self.ack_fd, std.mem.asBytes(&one), @sizeOf(u64))) == .INTR) {}
+    }
+
+    /// Under write_mutex. Never skip an event, including the suffix of a
+    /// short write. No thread waits for the app while holding this lock.
+    fn sendSession(self: *AppLink, io: Io, bytes: []const u8, fd: ?i32) !void {
+        if (bytes.len == 0) return;
+        errdefer self.stream.shutdown(io, .both) catch {};
+        const out = &self.output.?;
+        const empty = out.bytes.items.len == 0;
+        const n = if (empty) try shm.sendSome(self.stream.socket.handle, bytes, fd, true) else 0;
+        if (n == bytes.len) return;
+        try out.append(bytes[n..], if (n == 0) fd else null);
+        if (empty) {
+            out.pending.store(true, .release);
+            self.wake();
+        }
     }
 
     fn write(self: *AppLink, io: Io, bytes: []const u8) !void {
         self.write_mutex.lockUncancelable(io);
         defer self.write_mutex.unlock(io);
+        if (self.output != null) return self.sendSession(io, bytes, null);
         var send_buf: [4096]u8 = undefined;
         var writer = self.stream.writer(io, &send_buf);
         try writer.interface.writeAll(bytes);
@@ -289,11 +410,13 @@ const AppLink = struct {
     fn sendWithFd(self: *AppLink, io: Io, bytes: []const u8, fd: i32) !void {
         self.write_mutex.lockUncancelable(io);
         defer self.write_mutex.unlock(io);
+        if (self.output != null) return self.sendSession(io, bytes, fd);
         try shm.sendWithFd(self.stream.socket.handle, bytes, fd);
     }
 
     fn destroy(self: *AppLink, io: Io, gpa: std.mem.Allocator) void {
         self.stream.close(io);
+        if (self.output) |*out| out.deinit();
         if (self.ack_fd >= 0) _ = linux.close(self.ack_fd);
         self.acks.deinit(gpa);
         self.created.deinit(gpa);
@@ -433,11 +556,12 @@ const AppConn = struct {
     dmabuf_creates: std.AutoHashMapUnmanaged(u32, *dmabuf.Buffer) = .empty,
     surfaces: std.AutoHashMapUnmanaged(u32, SurfaceState) = .empty,
     /// COMMIT notices not yet ACKed (handle backends, dmabuf virtgpu,
-    /// external buffers; a handful at most, so a list).
-    pending: std.ArrayList(Pending) = .empty,
+    /// external buffers). A session can keep one per surface indefinitely.
+    pending: std.array_hash_map.Auto(u32, Pending) = .empty,
     /// The next COMMIT's serial: 1, 2, 3, … (never 0), one space for every
     /// COMMIT of this conn whatever its kind (STREAM.md).
     next_serial: u32 = 1,
+    serial_wrapped: bool = false,
     /// ACK serials taken from `app.acks` (swapped under its mutex).
     acks_taken: std.ArrayList(u32) = .empty,
     /// Frames produced by one app read burst; sent as ONE link message.
@@ -453,19 +577,28 @@ const AppConn = struct {
     fence_timeout_logged: bool = false,
 
     fn init(relay: *Relay, conn_id: u32, app: *AppLink, link: *Link) AppConn {
+        var pixels = buffers.Conn.init(relay.backend, relay.gpa, relay.io, conn_id, &relay.next_handle_id);
+        if (relay.retain_fronts and relay.backend == .kwshm)
+            pixels.handle.fallback = .{ .gpa = relay.gpa, .io = relay.io, .conn_id = conn_id };
         return .{
             .relay = relay,
             .conn_id = conn_id,
             .app = app,
             .link = link,
             .frames = link.frame_callbacks,
-            .pixels = .init(relay.backend, relay.gpa, relay.io, conn_id, &relay.next_handle_id),
+            .pixels = pixels,
         };
     }
 
     fn advanceSerial(self: *AppConn) void {
-        self.next_serial +%= 1;
-        if (self.next_serial == 0) self.next_serial = 1;
+        while (true) {
+            self.next_serial +%= 1;
+            if (self.next_serial == 0) {
+                self.next_serial = 1;
+                self.serial_wrapped = true;
+            }
+            if (!self.serial_wrapped or !self.pending.contains(self.next_serial)) return;
+        }
     }
 
     fn surfaceState(self: *AppConn, surface_id: u32) !*SurfaceState {
@@ -482,6 +615,39 @@ const AppConn = struct {
         }
     }
 
+    /// retain arrives at driver teardown, after the commit(s) and before
+    /// wl_buffer.destroy. Tie the fd to those serials, never to a reusable
+    /// object id. A viewer ACK alone does not retire a session front.
+    fn retainExternal(self: *AppConn, id: u32, fd: i32) bool {
+        if (!self.relay.retain_fronts or !self.relay.external or id == 0) return false;
+        const tracked = self.buffers.getPtr(id) orelse return false;
+        if (tracked.busy == 0 or tracked.source != .external or tracked.source.external.lease != null) return false;
+        if (self.relay.external_leases.fetchAdd(1, .monotonic) >= ExternalLease.limit) {
+            _ = self.relay.external_leases.fetchSub(1, .monotonic);
+            return false;
+        }
+        const lease = self.relay.gpa.create(ExternalLease) catch {
+            _ = self.relay.external_leases.fetchSub(1, .monotonic);
+            return false;
+        };
+        lease.* = .{ .fd = fd, .refs = tracked.busy };
+        tracked.source.external.lease = lease;
+        for (self.pending.values()) |*p| {
+            if (p.buffer_id != id) continue;
+            std.debug.assert(p.hold == .external and p.hold.external == null);
+            p.hold.external = lease;
+        }
+        return true;
+    }
+
+    fn unrefLease(self: *AppConn, lease: *ExternalLease) void {
+        lease.refs -= 1;
+        if (lease.refs != 0) return;
+        _ = linux.close(lease.fd);
+        self.relay.gpa.destroy(lease);
+        _ = self.relay.external_leases.fetchSub(1, .monotonic);
+    }
+
     /// wl_buffer `id` is gone (destroyed, or its id reused): forgotten with
     /// no release, ever — a late release would hit whatever object takes
     /// the id next. Its un-ACKed COMMITs keep their handle (the backend's).
@@ -491,7 +657,7 @@ const AppConn = struct {
     /// pending buffer: attach(NULL)) — whatever object reuses the id.
     fn forgetBuffer(self: *AppConn, id: u32, tracked: Tracked) !void {
         self.dropSource(tracked.source);
-        for (self.pending.items) |*p| {
+        for (self.pending.values()) |*p| {
             if (p.buffer_id == id) p.buffer_id = 0;
         }
         var surf_it = self.surfaces.valueIterator();
@@ -508,7 +674,7 @@ const AppConn = struct {
                 d.deinit(self.relay.gpa);
                 self.relay.gpa.destroy(d);
             },
-            .external => {}, // an id: nothing held
+            .external => {}, // any lease belongs to pending COMMITs
         }
     }
 
@@ -518,11 +684,11 @@ const AppConn = struct {
     fn deinit(self: *AppConn) void {
         const gpa = self.relay.gpa;
         self.pixels.deinit();
-        // un-ACKed virtgpu COMMITs: their GEM references go (the engine
-        // forgets the conn's COMMITs with it)
-        for (self.pending.items) |p| switch (p.hold) {
+        // The engine forgets the conn's COMMITs with it.
+        for (self.pending.values()) |p| switch (p.hold) {
             .gem => |g| g.importer.unref(g.handle),
-            .backend, .none => {},
+            .external => |lease| if (lease) |l| self.unrefLease(l),
+            .backend => {},
         };
         self.pending.deinit(gpa);
         self.acks_taken.deinit(gpa);
@@ -565,15 +731,19 @@ const Tracked = struct {
         /// zwp_linux_buffer_params_v1.create/create_immed (owned)
         dmabuf: *dmabuf.Buffer,
         /// wland_external_buffer_manager_v1.create_buffer (`--external-buffers`):
-        /// the client's id and claims, checked as the compositor checks
-        /// them; no fd, nothing to free
-        external: stream.ExternalRef,
+        /// a lease, if any, belongs to the outstanding COMMITs
+        external: struct { ref: stream.ExternalRef, lease: ?*ExternalLease = null },
     };
+};
+
+const ExternalLease = struct {
+    const limit = 64;
+    fd: i32,
+    refs: u32,
 };
 
 /// One COMMIT notice awaiting its ACK.
 const Pending = struct {
-    serial: u32,
     /// the committed wl_buffer; 0 once it was destroyed (nothing to release)
     buffer_id: u32,
     /// what the COMMIT keeps alive until its ACK
@@ -582,9 +752,8 @@ const Pending = struct {
         backend: u32,
         /// dmabuf virtgpu: a reference on the resource's GEM handle
         gem: struct { importer: *virtgpu.Importer, handle: u32 },
-        /// nothing (an external buffer: the relay holds nothing for an id;
-        /// the ACK only settles the release)
-        none,
+        /// null unless a v2 client sent retain during this busy period
+        external: ?*ExternalLease,
     },
 };
 
@@ -594,6 +763,10 @@ const SurfaceState = struct {
     /// True from wl_surface.attach until the commit that latches it. Only
     /// that commit owes a wl_buffer.release (see finishCommit).
     pending_attach: bool = false,
+    /// Recreating a role remaps a live wl_surface. Its first attach
+    /// needs all the pixels, even if a copy shadow still matches.
+    full_on_attach: bool = false,
+    xdg_surface_id: u32 = 0,
     damage: shm.DamageList = .{},
     /// What the engine was last shown of this surface: the buffer's dims
     /// and the kind of content. A change of either (or the first commit)
@@ -680,7 +853,8 @@ pub fn serveAppScaled(relay: *Relay, app_stream: Io.net.Stream, scale: u32) void
     // relay.dmabuf is read only now, with a link attached: an on-demand
     // dial may have set it (see its field)
     const commits = relay.backend != .copy or relay.external or if (relay.dmabuf) |cfg| cfg.backend.sendsCommits() else false;
-    if (commits) {
+    if (relay.retain_fronts) app.output = .{ .gpa = gpa };
+    if (commits or relay.retain_fronts) {
         const rc = linux.eventfd(0, linux.EFD.CLOEXEC | linux.EFD.NONBLOCK);
         if (linux.errno(rc) != .SUCCESS) {
             relay.mutex.unlock(io);
@@ -810,12 +984,17 @@ pub fn sendBatch(link: *Link, msg: []const u8, max: usize) !void {
 }
 
 /// Block until the app socket is readable (true) or ACKs were queued; the
-/// ACKs are settled here, before the app's next requests. False = only ACKs.
+/// ACKs are settled here, before the app's next requests. Session
+/// output is also drained here. Never recv on POLLOUT alone.
 fn waitAppOrAcks(conn: *AppConn, sock: i32) !bool {
     var pfds = [2]linux.pollfd{
         .{ .fd = sock, .events = linux.POLL.IN, .revents = 0 },
         .{ .fd = conn.app.ack_fd, .events = linux.POLL.IN, .revents = 0 },
     };
+    const app = conn.app;
+    if (app.output) |*out| {
+        if (out.pending.load(.acquire)) pfds[0].events |= linux.POLL.OUT;
+    }
     while (true) {
         const rc = linux.poll(&pfds, pfds.len, -1);
         switch (linux.errno(rc)) {
@@ -827,8 +1006,14 @@ fn waitAppOrAcks(conn: *AppConn, sock: i32) !bool {
             },
         }
     }
+    if (pfds[0].revents & linux.POLL.OUT != 0) {
+        const io = conn.relay.io;
+        app.write_mutex.lockUncancelable(io);
+        defer app.write_mutex.unlock(io);
+        app.output.?.drain(sock) catch return error.EndOfStream;
+    }
     if (pfds[1].revents != 0) try drainAcks(conn);
-    return pfds[0].revents != 0;
+    return pfds[0].revents & ~@as(i16, linux.POLL.OUT) != 0;
 }
 
 /// Settle every ACK the link thread queued for this conn. The eventfd is
@@ -848,22 +1033,19 @@ fn drainAcks(conn: *AppConn) !void {
 /// The engine consumed COMMIT `serial`: its buffer is one notice less busy
 /// (maybe releasable now) and its handle one reference lighter.
 fn ackCommit(conn: *AppConn, serial: u32) !void {
-    for (conn.pending.items, 0..) |p, i| {
-        if (p.serial != serial) continue;
-        _ = conn.pending.swapRemove(i);
-        if (p.buffer_id != 0) {
-            const tracked = conn.buffers.getPtr(p.buffer_id).?; // forgetBuffer zeroes buffer_id
-            tracked.busy -= 1;
-            settleRelease(conn, p.buffer_id, tracked);
-        }
-        switch (p.hold) {
-            .backend => |token| try conn.pixels.acked(token, &conn.batch),
-            .gem => |g| g.importer.unref(g.handle),
-            .none => {},
-        }
-        return;
-    }
     // unknown serial (a duplicate, or never sent): ignored, per STREAM.md
+    const p = (conn.pending.fetchSwapRemove(serial) orelse return).value;
+    if (p.buffer_id != 0) {
+        const tracked = conn.buffers.getPtr(p.buffer_id).?; // forgetBuffer zeroes buffer_id
+        tracked.busy -= 1;
+        if (tracked.busy == 0 and tracked.source == .external) tracked.source.external.lease = null;
+        settleRelease(conn, p.buffer_id, tracked);
+    }
+    switch (p.hold) {
+        .backend => |token| try conn.pixels.acked(token, &conn.batch),
+        .gem => |g| g.importer.unref(g.handle),
+        .external => |lease| if (lease) |l| conn.unrefLease(l),
+    }
 }
 
 /// Minimum spacing between frame-callback batches for one conn (~60 Hz). Two
@@ -956,6 +1138,16 @@ fn handleAppMessage(conn: *AppConn, header: wire.Header, msg_bytes: []const u8) 
         const e = entry orelse break :decode;
         if (header.opcode >= e.iface.requests.len) break :decode;
         const msg = &e.iface.requests[header.opcode];
+        const external_manager = std.mem.eql(u8, e.iface.name, "wland_external_buffer_manager_v1");
+        if (external_manager and std.mem.eql(u8, msg.name, "retain")) {
+            // Always consume the fd, even for a malformed or unoffered
+            // request. A leftover fd would become the next shm pool, etc.
+            const fd = conn.fds.pop() orelse return error.ReadFailed;
+            const body = msg_bytes[wire.header_size..];
+            if (e.version != 2 or body.len != 4 or !conn.retainExternal(std.mem.readInt(u32, body[0..4], .little), fd))
+                _ = linux.close(fd);
+            return; // wholly local: neither WIRE nor FDMSG
+        }
         var vals: [wire.max_args]wire.Value = undefined;
         const args = wire.decodeArgs(msg_bytes[wire.header_size..], msg.args, &vals) catch break :decode;
         try conn.objects.trackNewIds(gpa, msg, args, e.version);
@@ -1058,7 +1250,10 @@ fn handleAppMessage(conn: *AppConn, header: wire.Header, msg_bytes: []const u8) 
                     params.deinit();
                 }
             }
-        } else if (std.mem.eql(u8, iname, "wland_external_buffer_manager_v1") and std.mem.eql(u8, msg.name, "create_buffer")) {
+        } else if (external_manager and msg.destructor) {
+            // Reject stale retain requests but still consume their fds.
+            try conn.objects.put(gpa, header.object_id, e.iface, 0);
+        } else if (external_manager and std.mem.eql(u8, msg.name, "create_buffer")) {
             // args: buffer, id_hi, id_lo, width, height, format, flags.
             // Without --external-buffers the compositor never offered the
             // global (a bind of it is its protocol error): nothing to track.
@@ -1073,7 +1268,7 @@ fn handleAppMessage(conn: *AppConn, header: wire.Header, msg_bytes: []const u8) 
                     .format = args[5].uint,
                     .flags = args[6].uint,
                 };
-                const old = try conn.buffers.fetchPut(gpa, args[0].new_id, .{ .source = .{ .external = ref } });
+                const old = try conn.buffers.fetchPut(gpa, args[0].new_id, .{ .source = .{ .external = .{ .ref = ref } } });
                 if (old) |kv| try conn.forgetBuffer(kv.key, kv.value); // a live id reused: client bug
             }
         } else if (std.mem.eql(u8, iname, "wl_buffer") and msg.destructor) {
@@ -1139,6 +1334,21 @@ fn handleAppMessage(conn: *AppConn, header: wire.Header, msg_bytes: []const u8) 
                 // stays at the old size. Deferred to after the WIRE append.
                 commit_surface = header.object_id;
             }
+        } else if (std.mem.eql(u8, iname, "wl_subcompositor") and std.mem.eql(u8, msg.name, "get_subsurface")) {
+            if (conn.surfaces.getPtr(args[1].object)) |state| state.full_on_attach = true;
+        } else if (std.mem.eql(u8, iname, "xdg_wm_base") and std.mem.eql(u8, msg.name, "get_xdg_surface")) {
+            (try conn.surfaceState(args[1].object)).xdg_surface_id = args[0].new_id;
+        } else if (std.mem.eql(u8, iname, "xdg_surface") and
+            (msg.destructor or std.mem.eql(u8, msg.name, "get_toplevel") or std.mem.eql(u8, msg.name, "get_popup")))
+        {
+            // The xdg_surface can outlive its role. An initial empty
+            // configure commit must neither show nor consume the old pixels.
+            var it = conn.surfaces.valueIterator();
+            while (it.next()) |state| {
+                if (state.xdg_surface_id != header.object_id) continue;
+                if (msg.destructor) state.xdg_surface_id = 0 else state.full_on_attach = true;
+                break;
+            }
         }
     }
 
@@ -1176,6 +1386,16 @@ fn finishCommit(conn: *AppConn, surface_id: u32) !void {
     defer state.damage.reset(); // per-commit state, consumed whatever happens
     const latched = state.pending_attach;
     state.pending_attach = false;
+    if (latched and state.full_on_attach) {
+        state.full_on_attach = false;
+        state.forgetShown();
+    }
+    if (latched and state.buffer_id == 0 and conn.relay.retain_fronts) {
+        // The session drops the front on unmap. The next attach must
+        // restore the whole image even if the buffer size stays the same.
+        state.forgetShown();
+        conn.pixels.surfaceDestroyed(surface_id);
+    }
     // attach(null), or a buffer we never tracked: nothing to read or release
     const tracked = conn.buffers.getPtr(state.buffer_id) orelse return;
     if (latched) tracked.owed = true;
@@ -1184,7 +1404,7 @@ fn finishCommit(conn: *AppConn, surface_id: u32) !void {
     const view: dmabuf.View = switch (tracked.source) {
         .shm => |b| .{ .pixels = b },
         .dmabuf => |d| if (conn.relay.dmabuf) |cfg| d.view(cfg.backend, conn.relay.gpa, conn.conn_id, state.buffer_id) else .unreadable,
-        .external => |ref| .{ .external = ref },
+        .external => |ext| .{ .external = ext.ref },
     };
     const dmabuf_buffer: ?*dmabuf.Buffer = if (tracked.source == .dmabuf) tracked.source.dmabuf else null;
 
@@ -1222,8 +1442,14 @@ fn finishCommit(conn: *AppConn, surface_id: u32) !void {
         const resized = state.last_w != width or state.last_h != height or state.last_kind != kind;
 
         var rect_buf: [shm.DamageList.cap]shm.Rect = undefined;
-        const rects = state.damage.clamped(&rect_buf, width, height, resized);
-        if (rects.len == 0) break :present; // nothing changed, nothing ships
+        var rects = state.damage.clamped(&rect_buf, width, height, resized);
+        if (rects.len == 0) {
+            // A new attachment with identical content still replaces the
+            // session's retained buffer. Keep an empty commit without an
+            // attach cheap, and leave copy and passthrough timing alone.
+            if (!latched or !conn.relay.retain_fronts or (kind == .pixels and conn.pixels == .copy)) break :present;
+            rects = state.damage.clamped(&rect_buf, width, height, true);
+        }
         try conn.pending.ensureUnusedCapacity(conn.relay.gpa, 1);
         const serial = conn.next_serial;
         switch (view) {
@@ -1252,7 +1478,7 @@ fn finishCommit(conn: *AppConn, surface_id: u32) !void {
                         std.debug.assert(b.serial == serial);
                         conn.advanceSerial();
                         tracked.busy += 1;
-                        conn.pending.appendAssumeCapacity(.{ .serial = serial, .buffer_id = state.buffer_id, .hold = .{ .backend = b.token } });
+                        conn.pending.putAssumeCapacityNoClobber(serial, .{ .buffer_id = state.buffer_id, .hold = .{ .backend = b.token } });
                     },
                 }
             },
@@ -1274,7 +1500,7 @@ fn finishCommit(conn: *AppConn, surface_id: u32) !void {
                 conn.advanceSerial();
                 r.importer.ref(r.gem); // the resource lives until this COMMIT's ACK
                 tracked.busy += 1;
-                conn.pending.appendAssumeCapacity(.{ .serial = serial, .buffer_id = state.buffer_id, .hold = .{ .gem = .{ .importer = r.importer, .handle = r.gem } } });
+                conn.pending.putAssumeCapacityNoClobber(serial, .{ .buffer_id = state.buffer_id, .hold = .{ .gem = .{ .importer = r.importer, .handle = r.gem } } });
                 // the engine now shows a GPU image: the copy backend's
                 // shadow no longer mirrors it and would trim the next
                 // pixels away as "unchanged" (a full rect alone is not
@@ -1285,12 +1511,14 @@ fn finishCommit(conn: *AppConn, surface_id: u32) !void {
             .external => |ref| {
                 // the id goes as the client gave it: no device, no fence —
                 // ordering is the client's and the embedder's (STREAM.md
-                // kind external). Nothing is held until the ACK; it only
-                // settles the release.
+                // kind external). A retained buffer committed again while
+                // still busy shares its lease until the last ACK.
                 try conn.batch.externalCommit(conn.relay.gpa, conn.conn_id, surface_id, serial, ref, rects);
                 conn.advanceSerial();
                 tracked.busy += 1;
-                conn.pending.appendAssumeCapacity(.{ .serial = serial, .buffer_id = state.buffer_id, .hold = .none });
+                const lease = tracked.source.external.lease;
+                if (lease) |l| l.refs += 1;
+                conn.pending.putAssumeCapacityNoClobber(serial, .{ .buffer_id = state.buffer_id, .hold = .{ .external = lease } });
                 // as for virtgpu: the engine shows an image the copy
                 // backend's shadow knows nothing of
                 conn.pixels.surfaceDestroyed(surface_id);
@@ -1730,7 +1958,7 @@ fn handleEngineFrame(relay: *Relay, frame: stream.Frame) void {
             // the file comment); a closed conn's ACKs are ignored
             const app = relay.acquireApp(a.conn_id) orelse return;
             defer relay.releaseApp(app);
-            app.pushAck(io, relay.gpa, a.serial);
+            _ = app.pushAck(io, relay.gpa, a.serial, .wait);
         },
         .dmabuf_created => |d| {
             // the app thread owns the buffer table: queue it there, before
@@ -1809,6 +2037,210 @@ test "sendBatch splits a burst over the record bound at frame boundaries, in ord
     cap.sent.clearRetainingCapacity();
     try sendBatch(&link, msg, stream.max_record_len);
     try std.testing.expectEqual(@as(usize, 1), cap.sent.items.len);
+}
+
+test "direct session dispatch is nonblocking and preserves app write order" {
+    const gpa = std.testing.allocator;
+    var threaded: Io.Threaded = .init(gpa, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var relay: Relay = .{ .io = io, .gpa = gpa };
+    defer relay.deinit();
+    const fds = try @import("harness.zig").socketpair();
+    defer _ = linux.close(fds[0]);
+    defer _ = linux.close(fds[1]);
+    var app: AppLink = .{
+        .stream = .{ .socket = .{ .handle = fds[0], .address = undefined } },
+        .output = .{ .gpa = gpa },
+    };
+    defer app.output.?.deinit();
+    try relay.conns.put(gpa, 1, &app);
+    defer _ = relay.conns.remove(1);
+
+    var batch: stream.Batch = .{};
+    defer batch.deinit(gpa);
+    try batch.wire(gpa, 1, "first");
+    _ = batch.finish();
+    {
+        app.write_mutex.lockUncancelable(io);
+        defer app.write_mutex.unlock(io);
+        try std.testing.expect(!relay.tryDispatch(batch.bytes.items));
+    }
+    try std.testing.expect(relay.tryDispatch(batch.bytes.items));
+    // Simulate a short send. An app-thread release races the queued
+    // flush and must get out after the suffix, with nothing duplicated.
+    try std.testing.expectEqual(2, linux.write(fds[0], "se", 2));
+    try app.output.?.append("cond", null);
+    try app.write(io, "last");
+    try app.output.?.drain(fds[0]);
+    var bytes: [64]u8 = undefined;
+    const n = linux.recvfrom(fds[1], &bytes, bytes.len, linux.MSG.DONTWAIT, null, null);
+    try std.testing.expectEqual(15, n);
+    try std.testing.expectEqualStrings("firstsecondlast", bytes[0..n]);
+
+    // The direct path must not consume any part of a mixed batch.
+    batch.clear();
+    try batch.wire(gpa, 1, "event");
+    try batch.ack(gpa, 1, 40);
+    const mixed = batch.finish();
+    try std.testing.expect(!relay.tryDispatch(mixed));
+    const rc = linux.eventfd(0, linux.EFD.NONBLOCK | linux.EFD.CLOEXEC);
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(rc));
+    app.ack_fd = @intCast(rc);
+    defer _ = linux.close(app.ack_fd);
+    defer app.acks.deinit(gpa);
+    batch.clear();
+    try batch.ack(gpa, 1, 41);
+    {
+        app.ack_mutex.lockUncancelable(io);
+        defer app.ack_mutex.unlock(io);
+        try std.testing.expect(!relay.tryDispatch(batch.bytes.items));
+    }
+    try std.testing.expect(relay.tryDispatch(batch.bytes.items));
+    try std.testing.expectEqualSlices(u32, &.{41}, app.acks.items);
+}
+
+test "a full session socket cannot hold up the next app or lose a queued fd" {
+    const gpa = std.testing.allocator;
+    var threaded: Io.Threaded = .init(gpa, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var relay: Relay = .{ .io = io, .gpa = gpa };
+    defer relay.deinit();
+    const pair = @import("harness.zig").socketpair;
+    const slow = try pair();
+    defer _ = linux.close(slow[0]);
+    defer _ = linux.close(slow[1]);
+    const fast = try pair();
+    defer _ = linux.close(fast[0]);
+    defer _ = linux.close(fast[1]);
+    const rc = linux.eventfd(0, linux.EFD.NONBLOCK | linux.EFD.CLOEXEC);
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(rc));
+    var a: AppLink = .{
+        .stream = .{ .socket = .{ .handle = slow[0], .address = undefined } },
+        .output = .{ .gpa = gpa },
+        .ack_fd = @intCast(rc),
+    };
+    defer _ = linux.close(a.ack_fd);
+    defer a.output.?.deinit();
+    var b: AppLink = .{
+        .stream = .{ .socket = .{ .handle = fast[0], .address = undefined } },
+        .output = .{ .gpa = gpa },
+    };
+    defer b.output.?.deinit();
+    try relay.conns.put(gpa, 1, &a);
+    defer _ = relay.conns.remove(1);
+    try relay.conns.put(gpa, 2, &b);
+    defer _ = relay.conns.remove(2);
+
+    var buf: [16384]u8 = @splat(0xff);
+    var used: usize = 0;
+    while (true) {
+        const n = try shm.sendSome(slow[0], &buf, null, true);
+        if (n == 0) break;
+        used += n;
+    }
+    var batch: stream.Batch = .{};
+    defer batch.deinit(gpa);
+    try batch.wire(gpa, 1, "first");
+    _ = batch.finish();
+    try std.testing.expect(relay.tryDispatch(batch.bytes.items));
+    try std.testing.expect(a.output.?.pending.load(.acquire));
+    const file = try shm.createMemfd("wland-test", "data");
+    try a.sendWithFd(io, "second", file);
+    _ = linux.close(file); // callers close their original fd immediately
+    batch.clear();
+    try batch.wire(gpa, 1, "third");
+    try batch.wire(gpa, 2, "fast");
+    handleEngineMessage(&relay, batch.finish());
+    const got = linux.recvfrom(fast[1], &buf, buf.len, linux.MSG.DONTWAIT, null, null);
+    try std.testing.expectEqual(4, got);
+    try std.testing.expectEqualStrings("fast", buf[0..got]);
+
+    // An empty-to-nonempty transition wakes the app exactly once.
+    var wakes: u64 = undefined;
+    try std.testing.expectEqual(8, linux.read(a.ack_fd, std.mem.asBytes(&wakes), 8));
+    try std.testing.expectEqual(1, wakes);
+    while (used > 0) {
+        const n = linux.recvfrom(slow[1], &buf, @min(used, buf.len), linux.MSG.DONTWAIT, null, null);
+        try std.testing.expect(n != 0 and n <= used);
+        used -= n;
+    }
+    var conn: AppConn = undefined;
+    conn.app = &a;
+    conn.relay = &relay;
+    conn.conn_id = 1;
+    try std.testing.expect(!try waitAppOrAcks(&conn, slow[0]));
+    try std.testing.expect(!a.output.?.pending.load(.acquire));
+    var fds: shm.FdQueue = .{};
+    defer fds.drain();
+    var n: usize = 0;
+    while (n < 16) {
+        const read = try shm.recvWithFds(slow[1], buf[n..], &fds);
+        try std.testing.expect(read > 0);
+        n += read;
+    }
+    try std.testing.expectEqualStrings("firstsecondthird", buf[0..n]);
+    try std.testing.expectEqual(1, fds.len);
+    try std.testing.expectEqual(4, linux.pread(fds.fds[0], &buf, 4, 0));
+    try std.testing.expectEqualStrings("data", buf[0..4]);
+}
+
+test "session output bounds retained bytes and descriptors" {
+    const gpa = std.testing.allocator;
+    var out: SessionOutput = .{ .gpa = gpa };
+    defer out.deinit();
+    const file = try shm.createMemfd("wland-test", "data");
+    defer _ = linux.close(file);
+    const block = try gpa.alloc(u8, SessionOutput.max_bytes);
+    defer gpa.free(block);
+    @memset(block, 0);
+    try out.append(block, null);
+    try std.testing.expectError(error.Full, out.append("x", null));
+    out.start = block.len - 1;
+    for (0..SessionOutput.max_fds) |_| try out.append("y", file);
+    try std.testing.expectError(error.Full, out.append("z", file));
+    try std.testing.expectEqual(0, out.start);
+    for (out.files.items, 0..) |fd, i| try std.testing.expectEqual(i + 1, fd.at);
+}
+
+test "external leases: the relay cap and passthrough refuse a retain without disturbing the outstanding commit" {
+    const gpa = std.testing.allocator;
+    var threaded: std.Io.Threaded = .init(gpa, .{});
+    defer threaded.deinit();
+    var relay: Relay = .{ .io = threaded.io(), .gpa = gpa, .external = true };
+    defer relay.deinit();
+    var link: Link = undefined;
+    var app: AppLink = .{ .stream = undefined };
+    var conn: AppConn = .init(&relay, 1, &app, &link);
+    defer conn.deinit();
+    try conn.buffers.put(gpa, 7, .{ .busy = 1, .source = .{ .external = .{ .ref = undefined } } });
+    try conn.pending.put(gpa, 1, .{ .buffer_id = 7, .hold = .{ .external = null } });
+    try std.testing.expect(!conn.retainExternal(7, -1));
+    relay.retain_fronts = true;
+    relay.external_leases.store(ExternalLease.limit, .monotonic);
+    try std.testing.expect(!conn.retainExternal(7, -1));
+    try std.testing.expectEqual(ExternalLease.limit, relay.external_leases.load(.monotonic));
+    try std.testing.expect(conn.pending.get(1).?.hold.external == null);
+    relay.external_leases.store(0, .monotonic);
+}
+
+test "an idle surface can retain a serial through wrap while other surfaces redraw" {
+    const gpa = std.testing.allocator;
+    var conn: AppConn = undefined;
+    conn.pending = .empty;
+    defer conn.pending.deinit(gpa);
+    for ([_]u32{ 1, 2, 4 }) |serial| try conn.pending.put(gpa, serial, .{ .buffer_id = 0, .hold = .{ .external = null } });
+    conn.next_serial = std.math.maxInt(u32);
+    conn.serial_wrapped = false;
+    conn.advanceSerial();
+    try std.testing.expectEqual(3, conn.next_serial);
+    conn.advanceSerial();
+    try std.testing.expectEqual(5, conn.next_serial);
+    try ackCommit(&conn, 2);
+    try ackCommit(&conn, 2);
+    try std.testing.expectEqual(2, conn.pending.count());
+    try std.testing.expect(conn.pending.contains(1) and conn.pending.contains(4));
 }
 
 test "a pipe fd intercepted by a conn whose link already detached is closed, not parked" {

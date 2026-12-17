@@ -33,6 +33,9 @@ export interface WlandOptions {
   /** Default: createWsLink(`ws(s)://<location.host>/ws`), dialled again
    *  after a drop while it is a session link (see `reconnect`). */
   link?: Link;
+  /** Format a log event for each Wayland request (default true).
+   *  Disable to avoid this work and the extra session traffic. */
+  logRequests?: boolean;
   /** The default link only: when a session link (Engine.session(): a
    *  `wlandr --profile session`, whose apps outlive the link) closes other
    *  than by a takeover, connect again (backing off from 0.5 s to 10 s);
@@ -78,6 +81,8 @@ export interface WlandOptions {
   scale?: number;
   /** See ViewOptions.webgl. */
   webgl?: 'auto' | 'always' | 'never';
+  /** See ViewOptions.webglLimit. */
+  webglLimit?: number;
   /** A fullscreen window also puts `container` into the browser's
    *  fullscreen (WindowManagerOptions.browserFullscreen). Default false:
    *  fullscreen windows fill the container. */
@@ -254,7 +259,8 @@ export async function createWland(options: WlandOptions): Promise<Wland> {
   };
   const log = (line: string) => each(onEvent, { type: 'log', line });
 
-  const view = createView({ container, webgl: options.webgl, log, onWindowsChange, mount: options.mount, unmount: options.unmount,
+  const view = createView({ container, webgl: options.webgl, webglLimit: options.webglLimit, log, onWindowsChange, mount: options.mount, unmount: options.unmount,
+    onRepaint: (conn, surface) => engine?.repaint(conn, surface),
     focusOnMap: options.autoFocus !== false, manageDisplay: options.manageDisplay });
   // set before the link starts: events only flow after engine.start()
   let engine: Engine | undefined, input: Input | undefined, wm: WindowManager | undefined;
@@ -290,6 +296,7 @@ export async function createWland(options: WlandOptions): Promise<Wland> {
       buffers: options.buffers,
       gpu: options.gpu,
       decorations: options.decorations,
+      logRequests: options.logRequests,
       keymap: options.keymap,
       // a 2D-only view takes buffer-source commits swizzled by the core; a GL
       // view takes the rows as written (its shader swaps channels)

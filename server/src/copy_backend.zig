@@ -142,11 +142,10 @@ pub const Conn = struct {
         const shadow_gop = try self.shadows.getOrPut(gpa, c.surface_id);
         if (!shadow_gop.found_existing) shadow_gop.value_ptr.* = &.{};
         const shadow = shadow_gop.value_ptr;
-        // (Re)size the shadow to the current buffer dims. A size change gives
-        // a fresh (zeroed) shadow and coincides with `resized` (one
-        // full-buffer rect), so the whole buffer ships and populates it.
+        // A remap or a resize (even 4×2 → 2×4, with the same allocation)
+        // needs a whole image. The viewer has no prior pixels to trim against.
         const shadow_len = @as(usize, buf_w) * @as(usize, buf_h) * 4;
-        var fresh_shadow = false;
+        var fresh_shadow = c.resized;
         if (shadow.len != shadow_len) {
             if (shadow.len != 0) gpa.free(shadow.*);
             shadow.* = gpa.alloc(u8, shadow_len) catch &.{};

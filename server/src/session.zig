@@ -15,15 +15,17 @@
 //! messages (`send`, any relay thread) are fed to the core the way
 //! wland_on_frame feeds them; the core's output to the relay (WIRE, FDMSG,
 //! SRVOBJ, DMABUF_CREATED, PRESENTED) is queued for `recv` (the serveLink
-//! thread), which hands it to the relay exactly as a remote engine's would.
-//! Frame callbacks are the core's (`.engine`): the host's clock (a timer
-//! thread) ticks the compositor.
+//! thread). If the thread is waiting on an empty queue, one ACK or small
+//! WIRE can go directly to its app without waking the link thread.
+//! Frame callbacks are the core's (`.engine`). A viewer presenting shared
+//! buffers drives the clock. A timer thread covers gaps and other viewers.
 //!
 //! Toward the viewer, per step (one relay message, one viewer message, one
 //! tick) the frames go out as one message, in the order the compositor made
 //! them: core callbacks become EVENTs, pixel frames are forwarded as they
 //! came (after the host noted their dims, `noteBufferSize`, and kept them in
-//! a per-surface shadow image), CONN_OPEN / CONN_CLOSE pass through, and a
+//! a per-surface shadow image or held a reference to the current buffer),
+//! CONN_OPEN / CONN_CLOSE pass through, and a
 //! SURFACE goes out for every surface whose getters answer differently from
 //! what the viewer was last sent — inside a callback for the surface it
 //! names (and its root), before every pixel frame and at the end of every
@@ -31,24 +33,25 @@
 //!
 //! One viewer at a time; a new one takes over (the old one is kicked: a WS
 //! viewer gets close code 4000). Nothing goes to a viewer before its CALL
-//! init but FEATURE session; init answers with the scene replay ending in
+//! init but leading FEATUREs; init answers with the scene replay ending in
 //! EVENT synced. A viewer that goes: the core lets go of the seat
 //! (`Compositor.embedderGone`) and the apps are suspended; they stay
 //! connected.
 //!
 //! Defaults before any viewer: the core's own (scale 1, desktop
 //! core.compositor.output_width × output_height = 1280×720, not suspended).
-//! Clock: a tick every 16 ms while a viewer is attached (init'ed), every
-//! 256 ms while none is (apps keep running, slowly — idle_tick_every).
+//! Clock: the viewer’s estimated refresh rate (default 60 Hz), about 4 Hz
+//! with no visible viewer (apps keep running, slowly — idle_tick_every).
 //!
 //! Locking. `mutex` (the host mutex) guards the compositor and everything
 //! the steps touch; every entry point (relay send, viewer message, tick,
 //! attach/detach) takes it for the whole step. Lock order:
 //!   host `mutex` → `vmutex` (the viewer slot) and host `mutex` → `out_mutex`
 //!   (the relay-bound queue); never the reverse.
-//!   The relay never holds relay.mutex while calling into a link, and the
-//!   host never takes relay.mutex, so the two are unordered and can't
-//!   deadlock. A viewer link's write lock is taken inside its send, under
+//!   The relay never holds relay.mutex while calling into a link.
+//!   Direct dispatch under out_mutex only tries relay.mutex and
+//!   AppLink.write_mutex, with a nonblocking send. A viewer link's
+//!   write lock is taken inside its send, under
 //!   the host mutex; a viewer link never calls into the host.
 //!   A takeover waits for the old viewer holding only `vmutex`, and kicks it
 //!   with `vmutex` alone (kick never blocks), so a viewer blocked in a send
@@ -65,11 +68,34 @@ const Region = core.compositor.Region;
 const Link = @import("link.zig").Link;
 const relay_mod = @import("relay.zig");
 
-/// Tick period while a viewer is attached (≈ a 60 Hz display).
-pub const tick_ms = 16;
-/// With no viewer the clock ticks every this many periods (≈ 4 Hz): frame
+/// Default until this viewer has an estimate of the display period.
+const default_period_ns = 16_666_667;
+/// With no visible viewer the clock ticks every this many periods (≈ 4 Hz): frame
 /// callbacks and presentation feedback keep apps alive without a display.
 pub const idle_tick_every = 16;
+
+/// Advance from the last deadline, skipping missed periods.
+fn nextDeadline(now: i96, last: i96, period: u32) i96 {
+    var deadline = last + period;
+    if (deadline <= now) deadline += (@divFloor(now - deadline, period) + 1) * period;
+    return deadline;
+}
+
+test "a display tick suppresses the timer, a burst coalesces and a stalled viewer cannot stop it" {
+    try std.testing.expectEqual(@as(i96, 116), nextDeadline(103, 100, 16));
+    try std.testing.expectEqual(@as(i96, 164), nextDeadline(161, 100, 16));
+    const s = try Session.create(std.testing.allocator, std.testing.io);
+    defer s.destroy();
+    s.period_ns = 8_000_000;
+    try std.testing.expect(s.timerDue(0));
+    s.viewerTick(10_000_000, 700);
+    s.viewerTick(10_500_000, 0);
+    try std.testing.expectEqual(10_000_000, s.viewer_tick_ns.?);
+    try std.testing.expect(!s.timerDue(18_000_000));
+    try std.testing.expect(s.timerDue(22_000_000));
+    s.viewerTick(26_000_000, 0);
+    try std.testing.expect(!s.timerDue(27_000_000));
+}
 
 const key = struct {
     fn of(conn_id: u32, surface_id: u32) u64 {
@@ -83,6 +109,44 @@ const key = struct {
 /// What a surface's last pixel frames left: tight RGBA rows, w*4 each.
 const Shadow = struct { w: u32, h: u32, px: []u8 };
 
+// A repaint requested while this viewer still has a read in flight
+// waits for its ACK. Never send two outstanding reads of the same serial.
+const Read = union(enum) { active, retired, repaint: u32 }; // repaint: surface id
+
+// One retained COMMIT per surface. The relay's usual pending serial
+// keeps the shm export, GEM reference or external buffer busy. This is
+// compositor ownership, independent of the viewer consuming a frame.
+const Front = struct {
+    serial: u32,
+    ref: union(stream.BufferKind) {
+        shm: stream.ShmRef,
+        virtgpu: stream.VirtgpuRef,
+        external: stream.ExternalRef,
+    },
+
+    fn decode(f: stream.CommitFrame) !Front {
+        return .{ .serial = f.serial, .ref = switch (f.kind) {
+            @intFromEnum(stream.BufferKind.shm) => .{ .shm = try f.shm() },
+            @intFromEnum(stream.BufferKind.virtgpu) => .{ .virtgpu = try f.virtgpu() },
+            @intFromEnum(stream.BufferKind.external) => .{ .external = try f.external() },
+            else => return error.BadKind,
+        } };
+    }
+
+    fn replay(self: Front, batch: *stream.Batch, gpa: std.mem.Allocator, conn: u32, sid: u32) !void {
+        switch (self.ref) {
+            inline else => |r, tag| {
+                const full = [_]stream.Rect{.{ .x = 0, .y = 0, .w = @intCast(r.width), .h = @intCast(r.height) }};
+                switch (tag) {
+                    .shm => try batch.shmCommit(gpa, conn, sid, self.serial, r, &full),
+                    .virtgpu => try batch.virtgpuCommit(gpa, conn, sid, self.serial, r, &full),
+                    .external => try batch.externalCommit(gpa, conn, sid, self.serial, r, &full),
+                }
+            },
+        }
+    }
+};
+
 pub const Session = struct {
     io: Io,
     gpa: std.mem.Allocator,
@@ -92,6 +156,8 @@ pub const Session = struct {
     // ---- under `mutex` ----------------------------------------------------
     mutex: Io.Mutex = .init,
     comp: Compositor,
+    period_ns: u32 = default_period_ns,
+    viewer_tick_ns: ?i96 = null,
     /// the current step's frames for the relay / the viewer
     to_relay: stream.Batch = .{},
     to_viewer: stream.Batch = .{},
@@ -106,7 +172,15 @@ pub const Session = struct {
     viewer_broken: bool = false,
     /// What the viewer was last sent per surface (SURFACE bytes).
     records: std.AutoHashMapUnmanaged(u64, [stream.SurfaceFrame.len]u8) = .empty,
-    shadows: std.AutoHashMapUnmanaged(u64, Shadow) = .empty,
+    /// A request since the last comparison may have changed the scene.
+    scene_dirty: bool = false,
+    shadows: std.array_hash_map.Auto(u64, Shadow) = .empty,
+    // (conn, surface) → front buffer, (conn, handle) → HANDLE_OPEN
+    fronts: std.array_hash_map.Auto(u64, Front) = .empty,
+    handles: std.array_hash_map.Auto(u64, []u8) = .empty,
+    // (conn, serial) → this viewer's outstanding read
+    reading: std.array_hash_map.Auto(u64, Read) = .empty,
+    external: bool = false,
     /// keyboard_locks_state last sent (null: not since init)
     locks_sent: ?u32 = null,
     /// read_selection ids of this viewer awaiting their answer
@@ -121,6 +195,8 @@ pub const Session = struct {
     out_mutex: Io.Mutex = .init,
     out_cond: Io.Condition = .init,
     out: std.ArrayList(u8) = .empty,
+    relay: *relay_mod.Relay = undefined,
+    reader_idle: bool = false,
     closed: bool = false,
 
     // ---- the viewer slot (`vmutex`) ----------------------------------------
@@ -147,6 +223,7 @@ pub const Session = struct {
             .link = .{ .ctx = self, .vtable = &link_vtable, .frame_callbacks = .engine },
         };
         const c = &self.comp;
+        c.log_requests = false; // no viewer yet
         c.fdmsg_fn = coreFdMsg;
         c.srvobj_fn = coreSrvObj;
         c.dmabuf_created_fn = coreDmabufCreated;
@@ -173,7 +250,15 @@ pub const Session = struct {
     /// Serve the relay on `link` (its own thread, relay.serveLink) and start
     /// the clock. Call before apps can connect.
     pub fn start(self: *Session, relay: *relay_mod.Relay) !void {
-        std.debug.assert(relay.gpa.ptr == self.gpa.ptr); // `recv` hands our bytes to its list
+        self.relay = relay;
+        // linkRecv swaps lists between the two ends.
+        std.debug.assert(relay.gpa.ptr == self.gpa.ptr and relay.gpa.vtable == self.gpa.vtable);
+        // Session capabilities are fixed for the life of the apps. The
+        // --link embedder opts in before the first wl_registry request.
+        self.external = relay.external;
+        self.comp.external_source = self.external;
+        self.comp.external_retain = self.external;
+        relay.retain_fronts = true;
         self.relay_thread = try std.Thread.spawn(.{}, relay_mod.serveLink, .{ relay, &self.link });
         self.clock = try std.Thread.spawn(.{}, clockLoop, .{self});
     }
@@ -191,9 +276,12 @@ pub const Session = struct {
         self.to_relay.deinit(gpa);
         self.to_viewer.deinit(gpa);
         self.records.deinit(gpa);
-        var it = self.shadows.valueIterator();
-        while (it.next()) |s| gpa.free(s.px);
+        for (self.shadows.values()) |s| gpa.free(s.px);
         self.shadows.deinit(gpa);
+        self.fronts.deinit(gpa);
+        for (self.handles.values()) |bytes| gpa.free(bytes);
+        self.handles.deinit(gpa);
+        self.reading.deinit(gpa);
         self.pending_reads.deinit(gpa);
         self.args.deinit(gpa);
         self.raw.deinit(gpa);
@@ -220,22 +308,41 @@ pub const Session = struct {
                 std.log.err("session: bad relay frame: {t}", .{err});
                 break;
             };
+            // Pixel frames compare the scene before they go to the
+            // viewer. No second scan if nothing changed after them.
+            switch (p.frame) {
+                .handle_open, .handle_close, .commit, .buffer, .buffer_lz => {},
+                else => self.scene_dirty = true,
+            }
             self.relayFrame(p.frame, rest[0..p.consumed]);
             rest = rest[p.consumed..];
+        }
+        // Only app requests can remove content without a role event
+        // (e.g. a cursor's attach(NULL)). No scan on ticks or viewer input.
+        // Check each surface's own content. A temporarily unmapped
+        // parent does not discard its subsurfaces' committed buffers.
+        inline for (.{ &self.fronts, &self.shadows }) |table| {
+            var i = table.count();
+            while (i > 0) {
+                i -= 1;
+                const k = table.keys()[i];
+                if (!self.comp.surfaceHasContent(key.conn(k), @truncate(k))) self.dropContent(k);
+            }
         }
         self.endStep();
     }
 
     /// The serveLink thread: the core's next output for the relay.
-    fn linkRecv(ctx: *anyopaque, gpa: std.mem.Allocator, out: *std.ArrayList(u8)) Link.RecvError!void {
+    fn linkRecv(ctx: *anyopaque, _: std.mem.Allocator, out: *std.ArrayList(u8)) Link.RecvError!void {
         const self: *Session = @ptrCast(@alignCast(ctx));
         self.out_mutex.lockUncancelable(self.io);
         defer self.out_mutex.unlock(self.io);
+        self.reader_idle = true;
         while (self.out.items.len == 0 and !self.closed) self.out_cond.waitUncancelable(self.io, &self.out_mutex);
+        self.reader_idle = false;
         if (self.out.items.len == 0) return error.EndOfStream;
         out.clearRetainingCapacity();
-        try out.appendSlice(gpa, self.out.items);
-        self.out.clearRetainingCapacity();
+        std.mem.swap(std.ArrayList(u8), out, &self.out);
     }
 
     /// Only ever at shutdown (tests): the relay's link goes down.
@@ -291,10 +398,88 @@ pub const Session = struct {
                 }
                 self.pixelFrame(b.conn_id, b.surface_id, b.width, b.height, b.n_rects, b.rect_bytes, self.raw.items, bytes);
             },
-            // the copy backend only (main.zig refuses the rest with
-            // --profile session): handle frames never come
+            .handle_open => |h| {
+                const saved = self.gpa.dupe(u8, bytes) catch return;
+                self.handles.put(self.gpa, key.of(h.conn_id, h.handle_id), saved) catch {
+                    self.gpa.free(saved);
+                    return;
+                };
+                self.forward(bytes);
+            },
+            .handle_close => |h| {
+                if (self.handles.fetchSwapRemove(key.of(h.conn_id, h.handle_id))) |old| self.gpa.free(old.value);
+                self.forward(bytes);
+            },
+            .commit => |f| self.commit(f, bytes),
             else => std.log.err("session: unexpected {t} frame from the relay", .{std.meta.activeTag(frame)}),
         }
+    }
+
+    // Only the session acknowledges the relay. A viewer ACK ends
+    // its read, never compositor ownership of the front buffer.
+    fn release(self: *Session, id: u64) void {
+        self.to_relay.ack(self.gpa, key.conn(id), @truncate(id)) catch
+            std.log.err("session: out of memory acknowledging a commit", .{});
+    }
+
+    fn retire(self: *Session, k: u64) void {
+        const front = self.fronts.fetchSwapRemove(k) orelse return;
+        _ = self.retireSerial(key.of(key.conn(k), front.value.serial));
+    }
+
+    /// A replacement can satisfy a waiting repaint by sending full damage.
+    fn retireSerial(self: *Session, id: u64) bool {
+        const read = self.reading.getPtr(id) orelse {
+            self.release(id);
+            return false;
+        };
+        defer read.* = .retired;
+        return read.* == .repaint;
+    }
+
+    /// The viewer lost a toplevel's pixels, not its scene or open handles.
+    /// Do not remap, reconfigure or release the buffer to the app.
+    fn repaint(self: *Session, conn: u32, sid: u32) void {
+        if (!self.live() or self.comp.surfaceRole(conn, sid) != .toplevel or !self.comp.surfaceHasContent(conn, sid)) return;
+        const k = key.of(conn, sid);
+        if (self.fronts.get(k)) |front| {
+            if (self.reading.getPtr(key.of(conn, front.serial))) |read| {
+                read.* = .{ .repaint = sid };
+                return;
+            }
+            self.sendFront(conn, sid, front, null);
+        } else if (self.shadows.get(k)) |shadow| {
+            self.wholeBuffer(conn, sid, shadow);
+        }
+    }
+
+    fn sendFront(self: *Session, conn: u32, sid: u32, front: Front, original: ?[]const u8) void {
+        self.reading.put(self.gpa, key.of(conn, front.serial), .active) catch return self.breakViewer();
+        if (original) |bytes| return self.forward(bytes);
+        front.replay(&self.to_viewer, self.gpa, conn, sid) catch self.breakViewer();
+    }
+
+    fn commit(self: *Session, f: stream.CommitFrame, bytes: []const u8) void {
+        const k = key.of(f.conn_id, f.surface_id);
+        const id = key.of(f.conn_id, f.serial);
+        const front = Front.decode(f) catch return self.release(id);
+        if (!self.comp.surfaceHasContent(f.conn_id, f.surface_id)) return self.release(id);
+        const old = self.fronts.fetchPut(self.gpa, k, front) catch return self.release(id);
+        const full = if (old) |prev| self.retireSerial(key.of(f.conn_id, prev.value.serial)) else true;
+        if (self.shadows.fetchSwapRemove(k)) |shadow| self.gpa.free(shadow.value.px);
+        switch (front.ref) {
+            inline else => |r| self.comp.noteBufferSize(f.conn_id, f.surface_id, r.width, r.height),
+        }
+        if (!self.live()) return;
+        self.diffAll();
+        // An asynchronous viewer may keep draining the socket while
+        // its first read is stuck. Bound the backlog of obsolete reads,
+        // including repeated damage to one surface without new attaches.
+        // Detach ends the reads and leaves every current front replayable.
+        if (self.reading.count() -| self.fronts.count() >= 4096) return self.breakViewer();
+        // A remapped role and a replacement overtaking a repaint both
+        // need a whole image, even for one-pixel damage.
+        self.sendFront(f.conn_id, f.surface_id, front, if (full) null else bytes);
     }
 
     /// BUFFER / BUFFER_LZ (`bytes`, forwarded as they came; `pixels` the raw
@@ -303,6 +488,7 @@ pub const Session = struct {
     /// the frame on.
     fn pixelFrame(self: *Session, conn_id: u32, surface_id: u32, w: u32, h: u32, n_rects: u32, rect_bytes: []const u8, pixels: []const u8, bytes: []const u8) void {
         self.comp.noteBufferSize(conn_id, surface_id, w, h);
+        self.retire(key.of(conn_id, surface_id));
         self.keepPixels(conn_id, surface_id, w, h, n_rects, rect_bytes, pixels);
         self.diffAll();
         self.forward(bytes);
@@ -316,7 +502,7 @@ pub const Session = struct {
             // a new size: what the viewer shows is only what this frame names
             if (gop.found_existing) gpa.free(gop.value_ptr.px);
             const px = gpa.alloc(u8, len) catch {
-                _ = self.shadows.remove(key.of(conn_id, surface_id));
+                _ = self.shadows.swapRemove(key.of(conn_id, surface_id));
                 return;
             };
             @memset(px, 0);
@@ -341,21 +527,24 @@ pub const Session = struct {
         }
     }
 
-    fn dropShadow(self: *Session, k: u64) void {
-        if (self.shadows.fetchRemove(k)) |kv| self.gpa.free(kv.value.px);
-        _ = self.records.remove(k);
+    fn dropContent(self: *Session, k: u64) void {
+        self.retire(k);
+        if (self.shadows.fetchSwapRemove(k)) |kv| self.gpa.free(kv.value.px);
     }
 
     /// A conn closed: its records and shadows end (CONN_CLOSE ends them on
     /// the viewer too).
     fn dropConn(self: *Session, conn_id: u32) void {
-        scan: while (true) {
-            var it = self.shadows.keyIterator();
-            while (it.next()) |k| if (key.conn(k.*) == conn_id) {
-                self.dropShadow(k.*);
-                continue :scan;
-            };
-            break;
+        // The app thread releases its entire ledger on disconnect.
+        inline for (.{ &self.fronts, &self.handles, &self.reading, &self.shadows }) |table| {
+            var i = table.count();
+            while (i > 0) {
+                i -= 1;
+                if (key.conn(table.keys()[i]) != conn_id) continue;
+                if (@TypeOf(table) == @TypeOf(&self.handles)) self.gpa.free(table.values()[i]);
+                if (@TypeOf(table) == @TypeOf(&self.shadows)) self.gpa.free(table.values()[i].px);
+                table.swapRemoveAt(i);
+            }
         }
         scan: while (true) {
             var it = self.records.keyIterator();
@@ -390,7 +579,7 @@ pub const Session = struct {
     /// the step's frames go out — to the viewer as one message, to the
     /// relay's queue.
     fn endStep(self: *Session) void {
-        self.diffAll();
+        if (self.scene_dirty) self.diffAll();
         if (self.live()) {
             const l = self.comp.lockState();
             const locks = @as(u32, @intFromBool(l.caps_lock)) | @as(u32, @intFromBool(l.num_lock)) << 1;
@@ -407,21 +596,37 @@ pub const Session = struct {
             }
             self.to_viewer.clear();
         }
+        self.flushRelay();
+    }
+
+    fn flushRelay(self: *Session) void {
         const r = self.to_relay.finish();
         if (r.len > 0) {
+            defer self.to_relay.clear();
             self.out_mutex.lockUncancelable(self.io);
+            // Never overtake a previous batch or a write in progress.
+            if (self.reader_idle and self.out.items.len == 0 and !self.closed and self.relay.tryDispatch(r)) {
+                self.out_mutex.unlock(self.io);
+                return;
+            }
             const queued = self.out.appendSlice(self.gpa, r);
             self.out_mutex.unlock(self.io);
             queued catch std.log.err("session: out of memory, {d} B for the relay lost", .{r.len});
             self.out_cond.signal(self.io);
-            self.to_relay.clear();
         }
+    }
+
+    // A missing HANDLE_OPEN or COMMIT would leave a stale image or
+    // an outstanding read. Detach and allow a full replay instead.
+    fn breakViewer(self: *Session) void {
+        self.viewer_broken = true;
+        self.viewer.?.kick();
     }
 
     /// A whole frame for the viewer, as is.
     fn forward(self: *Session, bytes: []const u8) void {
         if (!self.live()) return;
-        const out = self.to_viewer.frame(self.gpa, bytes.len) catch return;
+        const out = self.to_viewer.frame(self.gpa, bytes.len) catch return self.breakViewer();
         @memcpy(out[0..bytes.len], bytes);
     }
 
@@ -479,6 +684,7 @@ pub const Session = struct {
 
     /// Every live surface whose SURFACE changed.
     fn diffAll(self: *Session) void {
+        self.scene_dirty = false;
         if (!self.live()) return;
         var it = self.comp.conns.iterator();
         while (it.next()) |kv| {
@@ -566,6 +772,8 @@ pub const Session = struct {
 
     fn evSurface(ctx: ?*anyopaque, conn_id: u32, surface_id: u32, value: u32) void {
         const self = of(ctx);
+        // A role can be recreated in this same burst, before endStep.
+        if (value == 0 and !self.comp.surfaceHasContent(conn_id, surface_id)) self.dropContent(key.of(conn_id, surface_id));
         if (value != core.compositor.surface_destroyed_code) self.noteNamed(conn_id, surface_id);
         if (self.beginEvent()) |w| {
             w.u32_(conn_id) catch return;
@@ -574,7 +782,10 @@ pub const Session = struct {
             self.endEvent(.surface_event);
         }
         // its record and pixels end with it (the viewer's too)
-        if (value == core.compositor.surface_destroyed_code) self.dropShadow(key.of(conn_id, surface_id));
+        if (value == core.compositor.surface_destroyed_code) {
+            self.dropContent(key.of(conn_id, surface_id));
+            _ = self.records.remove(key.of(conn_id, surface_id));
+        }
     }
 
     fn evInteractive(ctx: ?*anyopaque, conn_id: u32, surface_id: u32, kind: u32, value: u32) void {
@@ -733,21 +944,59 @@ pub const Session = struct {
     // the clock
     // ------------------------------------------------------------------
 
+    /// Both clock sources run under the host mutex. The viewer sends one
+    /// tick per display frame containing shared buffer reads. Use the
+    /// relay's monotonic clock even for these (the viewer can change).
+    fn tick(self: *Session, now: i96, period: u32, age_us: ?u32) void {
+        self.comp.tick(.{
+            .time_ms = @truncate(@as(u64, @intCast(@max(0, @divFloor(now, std.time.ns_per_ms))))),
+            .age_us = if (age_us) |age| @min(age, period / std.time.ns_per_us) else 0,
+            .refresh_ns = period,
+            .vsync = age_us != null,
+        });
+    }
+
+    fn viewerTick(self: *Session, now: i96, age_us: u32) void {
+        if (self.comp.suspended) return;
+        if (self.viewer_tick_ns) |last| {
+            // A delayed burst of messages is one display frame.
+            if (now - last < self.period_ns / 3) return;
+        }
+        self.viewer_tick_ns = now;
+        self.tick(now, self.period_ns, age_us);
+    }
+
+    fn timerDue(self: *const Session, now: i96) bool {
+        // Leave half a period for scheduling and link jitter. A viewer
+        // may stop ticking at any time, including before a frame request
+        // committed without damage. Never make callbacks depend on it.
+        const last = self.viewer_tick_ns orelse return true;
+        return now - last >= self.period_ns + self.period_ns / 2;
+    }
+
     fn clockLoop(self: *Session) void {
         var n: u32 = 0;
+        // Include scheduling latency and compositor work in each period.
+        // Skip missed deadlines instead of issuing a burst of callbacks.
+        var period: u32 = default_period_ns;
+        var deadline = Io.Clock.now(.awake, self.io).toNanoseconds();
         while (!self.stopping.load(.acquire)) {
-            self.io.sleep(.fromMilliseconds(tick_ms), .awake) catch {};
+            const now = Io.Clock.now(.awake, self.io).toNanoseconds();
+            deadline = nextDeadline(now, deadline, period);
+            const next: Io.Clock.Timestamp = .{ .clock = .awake, .raw = .fromNanoseconds(deadline) };
+            next.wait(self.io) catch {};
             n +%= 1;
             self.mutex.lockUncancelable(self.io);
             defer self.mutex.unlock(self.io);
-            const attached = self.viewer != null and self.synced;
-            if (!attached and n % idle_tick_every != 0) continue;
-            const now_ms = Io.Clock.now(.awake, self.io).toMilliseconds();
-            self.comp.tick(.{
-                .time_ms = @truncate(@as(u64, @intCast(@max(0, now_ms)))),
-                .refresh_ns = if (attached) 16_666_667 else 0,
-            });
-            self.endStep();
+            const visible = self.live() and !self.comp.suspended;
+            period = if (visible) self.period_ns else default_period_ns;
+            if (!visible and n % idle_tick_every != 0) continue;
+            const at = Io.Clock.now(.awake, self.io).toNanoseconds();
+            if (visible and !self.timerDue(at)) continue;
+            self.tick(at, if (visible) period else 0, null);
+            // tick only emits frame callbacks and presentation feedback
+            // to the apps. No viewer state or surface records changed.
+            self.flushRelay();
         }
     }
 
@@ -764,8 +1013,10 @@ pub const Session = struct {
         {
             var id: [8]u8 = undefined;
             std.mem.writeInt(u64, &id, self.session_id, .little);
-            var out: [stream.feature_header_len + 8]u8 = undefined;
-            link.send(stream.encodeFeature(&out, .session, &id)) catch {}; // a dead link fails its recv below
+            var out: [2 * stream.feature_header_len + 8]u8 = undefined;
+            var n = stream.encodeFeature(&out, .session, &id).len;
+            if (self.external) n += stream.encodeFeature(out[n..], .external_buffer, &.{}).len;
+            link.send(out[0..n]) catch {}; // a dead link fails its recv below
         }
         while (true) {
             self.vmutex.lockUncancelable(io);
@@ -803,7 +1054,6 @@ pub const Session = struct {
             defer self.mutex.unlock(io);
             if (self.viewer_broken) break;
             self.viewerMessage(msg.items);
-            self.endStep();
         }
 
         self.mutex.lockUncancelable(io);
@@ -812,7 +1062,14 @@ pub const Session = struct {
         self.vmutex.unlock(io);
         self.synced = false;
         self.viewer_broken = false;
+        self.comp.log_requests = false;
         self.records.clearRetainingCapacity();
+        // Reads on the old link are over. Keep only the front buffers,
+        // including commits whose ACK was in flight during a VM snapshot.
+        for (self.reading.keys(), self.reading.values()) |id, read| {
+            if (read == .retired) self.release(id);
+        }
+        self.reading.clearRetainingCapacity();
         self.pending_reads.clearRetainingCapacity();
         self.to_viewer.clear();
         self.locks_sent = null;
@@ -826,6 +1083,10 @@ pub const Session = struct {
 
     /// One viewer message: its CALLs, in order. Host mutex held.
     fn viewerMessage(self: *Session, data: []const u8) void {
+        // Ordinary ACKs need only the relay queue. A deferred repaint
+        // also sends the viewer an image.
+        var update_viewer = false;
+        defer if (update_viewer) self.endStep() else self.flushRelay();
         var rest = data;
         while (rest.len > 0) {
             const p = stream.parseNext(rest) catch |err| {
@@ -834,7 +1095,28 @@ pub const Session = struct {
             };
             rest = rest[p.consumed..];
             switch (p.frame) {
-                .call => |f| self.call(f) catch |err| std.log.warn("session: CALL {d}: {t}", .{ f.op, err }),
+                .ack => |a| {
+                    const id = key.of(a.conn_id, a.serial);
+                    const read = self.reading.fetchSwapRemove(id) orelse continue;
+                    switch (read.value) {
+                        .active => {},
+                        .retired => self.release(id),
+                        .repaint => |sid| {
+                            update_viewer = true;
+                            self.repaint(a.conn_id, sid);
+                        },
+                    }
+                },
+                .call => |f| {
+                    update_viewer = true;
+                    switch (@as(stream.CallOp, @enumFromInt(f.op))) {
+                        // Keys can update locks. endStep sends those
+                        // independently of surface geometry and roles.
+                        .key, .keyboard_locks, .set_refresh, .repaint => {},
+                        else => self.scene_dirty = true,
+                    }
+                    self.call(f) catch |err| std.log.warn("session: CALL {d}: {t}", .{ f.op, err });
+                },
                 else => std.log.warn("session: unexpected {t} frame from a viewer", .{std.meta.activeTag(p.frame)}),
             }
         }
@@ -854,18 +1136,25 @@ pub const Session = struct {
             // (1: the viewer's set_keymap comes next; absent or 0: the
             // built-in keymap — a viewer before set_keymap sends none)
             const keymap_follows = (a.u32_() catch 0) == 1;
+            c.log_requests = (a.u32_() catch 0) != 1;
             return self.attach(scale, scale_120, decorations == 1, keymap_follows);
         }
         if (!self.synced) return; // nothing before init
         switch (op) {
             .init => unreachable,
-            // a bitmask (wasm wland_set_gpu_source): bit 0 virtgpu; bit 1
-            // (external buffers) never applies here — the session relay
-            // takes no --external-buffers, so `external_source` stays false
+            // External buffers are decided at startup, before clients connect.
             .set_gpu_source => c.gpu_source = (try a.u32_()) & 1 != 0,
+            .repaint => self.repaint(try a.u32_(), try a.u32_()),
+            .set_refresh => {
+                self.period_ns = std.math.clamp(try a.u32_(), 4_166_667, 41_666_667);
+                if (a.rest.len != 0) self.viewerTick(Io.Clock.now(.awake, self.io).toNanoseconds(), try a.u32_());
+            },
             .set_dpr => c.setScale(try a.i32_(), try a.i32_()),
             .desktop_size => c.setDesktopSize(try a.i32_(), try a.i32_()),
-            .set_suspended => c.setSuspended(try a.u32_() != 0),
+            .set_suspended => {
+                c.setSuspended(try a.u32_() != 0);
+                if (c.suspended) self.viewer_tick_ns = null;
+            },
             .pointer_enter => c.pointerEnter(try a.u32_(), try a.u32_(), try a.i32_(), try a.i32_()),
             .pointer_leave => c.pointerLeave(try a.u32_()),
             .pointer_motion => {
@@ -987,6 +1276,8 @@ pub const Session = struct {
     /// mode is set before `synced`, so the replay carries what it made.
     fn attach(self: *Session, scale: i32, scale_120: i32, decorations_server: bool, keymap_follows: bool) void {
         const c = &self.comp;
+        self.period_ns = default_period_ns;
+        self.viewer_tick_ns = null;
         c.setScale(scale, scale_120);
         c.setSuspended(false);
         c.setDecorations(decorations_server);
@@ -1011,6 +1302,9 @@ pub const Session = struct {
             const open = stream.encodeConnFrame(.conn_open, conn_id);
             self.forward(&open);
         }
+        // Export announcements precede their first read, including
+        // handles a client will reuse after the replay.
+        for (self.handles.values()) |bytes| self.forward(bytes);
         // every surface's record first, parents first, then what describes
         // them (their SURFACE is current by then)
         for (conns) |conn_id| {
@@ -1025,6 +1319,10 @@ pub const Session = struct {
             defer gpa.free(ids);
             for (ids) |sid| {
                 if (!c.surfaceHasContent(conn_id, sid)) continue;
+                if (self.fronts.get(key.of(conn_id, sid))) |front| {
+                    self.sendFront(conn_id, sid, front, null);
+                    continue;
+                }
                 const s = self.shadows.get(key.of(conn_id, sid)) orelse continue;
                 self.wholeBuffer(conn_id, sid, s);
             }

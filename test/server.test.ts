@@ -15,7 +15,8 @@ const stop = (info: ServerInfo) => new Promise<unknown>((done) => {
 
 test('startServer: port 0, exclusive port and socket, nothing left after SIGTERM', async () => {
   const runtimeDir = mkdtempSync('/tmp/wl-srv-');
-  const quiet = { runtimeDir, onLog() {} };
+  // The desktop's optional Xwayland satellite would also reserve a .x11 file.
+  const quiet = { runtimeDir, xwayland: false, onLog() {} };
   try {
     const a = await startServer({ ...quiet, port: 0 });
     try {

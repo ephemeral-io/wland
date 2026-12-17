@@ -42,6 +42,20 @@ const procfd = (pid: number, fd: number, off: number, size: number) => [...u32(p
 const shmCommit = (conn: number, surface: number, serial: number, ref: number[], rects: number[][]) =>
   frame([0x0a], u32(conn, surface, serial, rects.length, 1, 24), u32(...ref), u32(...rects.flat().map((v) => v >>> 0)));
 
+test('init can skip request traces without losing diagnostics', async () => {
+  const { ex, calls, withBytes } = await core();
+  const query = frame([3], u32(5), [1], u32(5, 12), u32(1, (12 << 16) | 1, 2));
+  const feed = (bytes: Uint8Array) => withBytes(bytes, (p, n) => ex.wland_on_frame(p, n));
+  feed(query);
+  assert.ok(calls.log.some((line) => line.includes('get_registry')));
+  ex.wland_init(1, 120, 0, 0, 1);
+  calls.log.length = 0;
+  feed(query);
+  assert.ok(!calls.log.some((line) => line.includes('get_registry')));
+  feed(frame([1], u32(5, 8), u32(99, 8 << 16)));
+  assert.ok(calls.log.some((line) => line.includes('unknown@99')));
+});
+
 test('HANDLE_OPEN / HANDLE_CLOSE decode into js_handle_open / js_handle_close', async () => {
   const { ex, calls, withBytes } = await core();
   const msg = frame(
