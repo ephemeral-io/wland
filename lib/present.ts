@@ -109,18 +109,22 @@ function eachRect(commit: CommitEvent, fn: (x: number, y: number, w: number, h: 
 }
 
 /** A w×h rect of BGRA/BGRX rows (`stride` bytes apart, first pixel at
- *  src[off]) → tight RGBA in dst. `opaque` (bgrx) forces alpha to 255. */
+ *  src[off]) → tight RGBA in dst. `opaque` (bgrx) forces alpha to 255.
+ *  True when some pixel is translucent (alpha neither 0 nor 255). */
 export function swizzleRect(src: ArrayLike<number>, off: number, stride: number, w: number, h: number,
-  opaque: boolean, dst: { [i: number]: number }): void {
-  let d = 0;
+  opaque: boolean, dst: { [i: number]: number }): boolean {
+  let d = 0, translucent = 0;
   for (let r = 0; r < h; r++) {
     for (let s = off + r * stride, end = s + w * 4; s < end; s += 4, d += 4) {
       dst[d] = src[s + 2];
       dst[d + 1] = src[s + 1];
       dst[d + 2] = src[s];
-      dst[d + 3] = opaque ? 255 : src[s + 3];
+      const alpha = opaque ? 255 : src[s + 3];
+      dst[d + 3] = alpha;
+      translucent |= (alpha + 1) & 254; // 0 for alpha 0 and 255 only
     }
   }
+  return translucent !== 0;
 }
 
 export function make2DPresenter(canvas: HTMLCanvasElement): Presenter {
@@ -133,8 +137,9 @@ export function make2DPresenter(canvas: HTMLCanvasElement): Presenter {
     return tmp.subarray(0, size);
   };
   // Only ImageData needs this conversion. Most commits can skip it:
-  // known XRGB needs no scan, and opaque ARGB needs no copy. A packed
-  // view belongs to the engine and must never be modified.
+  // known XRGB needs no scan, the swizzle says whether ARGB rows do, and
+  // opaque packed ARGB needs no copy. A packed view belongs to the engine
+  // and must never be modified.
   const straight = (src: Uint8ClampedArray<ArrayBuffer>, borrowed: boolean) => {
     let i = 3;
     while (i < src.length && (src[i] === 255 || !src[i])) i += 4;
@@ -162,11 +167,11 @@ export function make2DPresenter(canvas: HTMLCanvasElement): Presenter {
         let view: Uint8ClampedArray<ArrayBuffer>;
         if (format === 'rgba') {
           view = new Uint8ClampedArray(pixels.buffer as ArrayBuffer, pixels.byteOffset + off, n);
+          if (!commit.opaque) view = straight(view, true);
         } else {
           view = scratch(n);
-          swizzleRect(pixels, off, stride, w, h, format === 'bgrx', view);
+          if (swizzleRect(pixels, off, stride, w, h, format === 'bgrx', view)) view = straight(view, false);
         }
-        if (format !== 'bgrx' && !commit.opaque) view = straight(view, format === 'rgba');
         ctx.putImageData(new ImageData(view, w, h), x, y);
       });
     },

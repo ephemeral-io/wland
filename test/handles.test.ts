@@ -245,6 +245,15 @@ test("present.ts swizzleRect (the 2D presenter's bgra/bgrx path) matches the cor
   }
 });
 
+test('present.ts swizzleRect says whether any pixel is translucent (the 2D presenter converts only those rects)', () => {
+  const has = (opaque: boolean, ...alphas: number[]) =>
+    swizzleRect(alphas.flatMap((a) => [1, 2, 3, a]), 0, alphas.length * 4, alphas.length, 1, opaque, []);
+  for (let a = 0; a < 256; a++) assert.equal(has(false, 255, a, 0), a !== 0 && a !== 255, `alpha ${a}`);
+  assert.equal(has(true, 128, 1), false); // forced opaque
+  // the bytes between rows are not the rect's
+  assert.equal(swizzleRect([0, 0, 0, 255, 9, 9, 9, 128, 0, 0, 0, 255], 0, 8, 1, 2, false, []), false);
+});
+
 test('unpresentable COMMITs are ACKed without a commit event', async () => {
   const mem = pixelBytes(STRIDE * H);
   const source = memorySource(new Map([[77, mem]]));
