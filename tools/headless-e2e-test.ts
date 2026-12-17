@@ -467,9 +467,12 @@ async function touch() {
     check(w1.x === w0.x + 100 && w1.y === w0.y + 50, `the finger dragged the window by (100, 50): ${w0.x},${w0.y} → ${w1.x},${w1.y}`);
     await until(() => lines(from).includes('cancel'), 3000, 'wl_touch.cancel').catch(() => {});
     await settle();
-    check(lines(from).join(' | ') === 'down 0 300,20 | frame | cancel', `the app's point cancelled, nothing of the drag reached it: ${lines(from).join(' | ')}`);
+    // (a session relay may have the app's move before the viewer's frame
+    // CALL, which then finds the points cancelled)
+    const got = lines(from).join(' | ');
+    check(got === 'down 0 300,20 | frame | cancel' || (hl.engine.session() && got === 'down 0 300,20 | cancel'), `the app's point cancelled, nothing of the drag reached it: ${got}`);
     hl.tap(w1.originX + 300, w1.originY + 250);
-    await expectLines(from, ['down 0 300,20', 'frame', 'cancel', 'down 0 300,250', 'frame', 'up 0', 'frame'], 'a tap after it is the app\'s again');
+    await expectLines(from, [...got.split(' | '), 'down 0 300,250', 'frame', 'up 0', 'frame'], 'a tap after it is the app\'s again');
   }
   await stop(app.p);
   await noWindows();
