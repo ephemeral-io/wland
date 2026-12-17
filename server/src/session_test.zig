@@ -1607,6 +1607,8 @@ test "a session copies only unexportable kwshm buffers and replays them after a 
     try present(c, w, 0x20);
     const file = c.next_id - 1;
     try waitRelease(&rig, c, file);
+    // (a copied buffer is released before its BUFFER reaches the session)
+    try rig.roundtrip(c);
     try std.testing.expectEqual(0, fake.live());
     const a = try rig.viewer();
     try a.init();
