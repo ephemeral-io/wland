@@ -1380,6 +1380,10 @@ The relay also has a timer. It skips ticks for one and a half periods
 after a viewer tick. This keeps copy-only, headless and stalled viewers,
 and apps requesting callbacks without changing pixels, from depending on
 display messages. Older relays ignore unknown CALLs and trailing arguments.
+Either tick leaves out the frame callback of a surface whose previous
+buffer the viewer is still reading (replaced, not ACKed). Its client would
+draw again with the front and that buffer both busy. A client with several
+callbacks due on the surface does not wait for them and gets them all.
 With no viewer, or while the viewer reports that it is suspended, the
 relay ticks at about 4 Hz. The relay notes the
 dims of every pixel frame itself, before the SURFACE that precedes it.

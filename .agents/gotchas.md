@@ -320,6 +320,11 @@ with it. New findings go in the matching section.
   backs off after a display tick, then takes over if the viewer stops.
   Both sources tick the same compositor under the host mutex. A commit
   without damage can still request a frame and needs this fallback.
+  With no visible viewer the timer sleeps the whole idle period. Whatever
+  makes a viewer visible must set `clock_wake`.
+  Neither source may outrun the viewer's reads: a client with two buffers
+  (weston-simple-shm's shape) asked for a third image stops for good.
+  `holdCallbacks` waits for the ACK of a replaced buffer, per surface.
 - **Repainting a lost presenter** (CALL 43) reuses a front's serial. Never
   overlap two reads of it. A pending repaint waits in `reading` for its
   ACK. Flush the new image even on an ACK-only message. A replacement

@@ -112,7 +112,7 @@ const Shadow = struct { w: u32, h: u32, px: []u8 };
 
 // A repaint requested while this viewer still has a read in flight
 // waits for its ACK. Never send two outstanding reads of the same serial.
-const Read = union(enum) { active, retired, repaint: u32 }; // repaint: surface id
+const Read = union(enum) { active, retired: u32, repaint: u32 }; // surface ids
 
 // One retained COMMIT per surface. The relay's usual pending serial
 // keeps the shm export, GEM reference or external buffer busy. This is
@@ -181,6 +181,8 @@ pub const Session = struct {
     handles: std.array_hash_map.Auto(u64, []u8) = .empty,
     // (conn, serial) → this viewer's outstanding read
     reading: std.array_hash_map.Auto(u64, Read) = .empty,
+    // (conn, callback) held back from this tick (holdCallbacks)
+    held: std.ArrayList(u64) = .empty,
     external: bool = false,
     /// keyboard_locks_state last sent (null: not since init)
     locks_sent: ?u32 = null,
@@ -286,6 +288,7 @@ pub const Session = struct {
         for (self.handles.values()) |bytes| gpa.free(bytes);
         self.handles.deinit(gpa);
         self.reading.deinit(gpa);
+        self.held.deinit(gpa);
         self.pending_reads.deinit(gpa);
         self.args.deinit(gpa);
         self.raw.deinit(gpa);
@@ -428,16 +431,16 @@ pub const Session = struct {
 
     fn retire(self: *Session, k: u64) void {
         const front = self.fronts.fetchSwapRemove(k) orelse return;
-        _ = self.retireSerial(key.of(key.conn(k), front.value.serial));
+        _ = self.retireSerial(key.of(key.conn(k), front.value.serial), @truncate(k));
     }
 
     /// A replacement can satisfy a waiting repaint by sending full damage.
-    fn retireSerial(self: *Session, id: u64) bool {
+    fn retireSerial(self: *Session, id: u64, sid: u32) bool {
         const read = self.reading.getPtr(id) orelse {
             self.release(id);
             return false;
         };
-        defer read.* = .retired;
+        defer read.* = .{ .retired = sid };
         return read.* == .repaint;
     }
 
@@ -469,7 +472,7 @@ pub const Session = struct {
         const front = Front.decode(f) catch return self.release(id);
         if (!self.comp.surfaceHasContent(f.conn_id, f.surface_id)) return self.release(id);
         const old = self.fronts.fetchPut(self.gpa, k, front) catch return self.release(id);
-        const full = if (old) |prev| self.retireSerial(key.of(f.conn_id, prev.value.serial)) else true;
+        const full = if (old) |prev| self.retireSerial(key.of(f.conn_id, prev.value.serial), f.surface_id) else true;
         if (self.shadows.fetchSwapRemove(k)) |shadow| self.gpa.free(shadow.value.px);
         switch (front.ref) {
             inline else => |r| self.comp.noteBufferSize(f.conn_id, f.surface_id, r.width, r.height),
@@ -952,12 +955,49 @@ pub const Session = struct {
     /// tick per display frame containing shared buffer reads. Use the
     /// relay's monotonic clock even for these (the viewer can change).
     fn tick(self: *Session, now: i96, period: u32, age_us: ?u32) void {
+        self.holdCallbacks();
+        defer self.unholdCallbacks();
         self.comp.tick(.{
             .time_ms = @truncate(@as(u64, @intCast(@max(0, @divFloor(now, std.time.ns_per_ms))))),
             .age_us = if (age_us) |age| @min(age, period / std.time.ns_per_us) else 0,
             .refresh_ns = period,
             .vsync = age_us != null,
         });
+    }
+
+    /// A surface whose replaced buffer the viewer is still reading gets no
+    /// frame callback yet: its client would draw a third image while both
+    /// the front and that buffer are busy, and one with two buffers either
+    /// gives up or waits for a callback that never comes again. On a
+    /// passthrough link a pending read holds up everything after it, which
+    /// comes to the same. A client that commits without waiting for its
+    /// callbacks (several are due) is not held: it would never catch up.
+    fn holdCallbacks(self: *Session) void {
+        for (self.reading.keys(), self.reading.values()) |id, read| {
+            if (read != .retired) continue;
+            const conn_id = key.conn(id);
+            const conn = self.comp.conns.get(conn_id) orelse continue;
+            var due: ?usize = null;
+            for (conn.frame_callbacks.items, 0..) |cb, i| {
+                if (cb.surface != read.retired or !cb.committed) continue;
+                if (due != null) break;
+                due = i;
+            } else if (due) |i| {
+                const cb = &conn.frame_callbacks.items[i];
+                self.held.append(self.gpa, key.of(conn_id, cb.id)) catch return;
+                cb.committed = false;
+            }
+        }
+    }
+
+    fn unholdCallbacks(self: *Session) void {
+        for (self.held.items) |k| {
+            const conn = self.comp.conns.get(key.conn(k)) orelse continue;
+            for (conn.frame_callbacks.items) |*cb| {
+                if (cb.id == @as(u32, @truncate(k))) cb.committed = true;
+            }
+        }
+        self.held.clearRetainingCapacity();
     }
 
     fn viewerTick(self: *Session, now: i96, age_us: u32) void {

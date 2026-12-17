@@ -1863,3 +1863,61 @@ test "session clock: with no visible viewer it wakes at the idle period only; a 
     }
     try std.testing.expect(best < 130);
 }
+
+test "session clock: a surface whose replaced buffer the viewer still reads gets no frame callback until the ACK; other surfaces, and a client that doesn't wait for its callbacks, do" {
+    const gpa = std.testing.allocator;
+    var rig: Rig = undefined;
+    try rig.startWithBuffers(gpa, .procfd);
+    defer rig.stop();
+    const c = try rig.connect();
+    const w = try openWindow(&rig, c);
+    const other = try rig.connect();
+    const ow = try openWindow(&rig, other);
+    const v = try rig.viewer();
+    try v.init();
+    try rig.synced(v);
+    const Cb = struct {
+        c: *Client,
+        id: u32,
+        fn done(x: @This()) bool {
+            return x.c.count(x.id, comptime op("wl_callback", .event, "done")) > 0;
+        }
+        fn ask(cl: *Client, win: Window) !@This() {
+            const id = cl.newId();
+            try cl.send(win.surface, comptime op("wl_surface", .request, "frame"), &.{.{ .new_id = id }});
+            return .{ .c = cl, .id = id };
+        }
+    };
+    // The viewer has read nothing yet: one image out, the callback comes.
+    const one = try Cb.ask(c, w);
+    try present(c, w, 0x10);
+    const first = c.next_id - 1;
+    try rig.until(one, Cb.done);
+    // The second replaces it: both buffers are busy now.
+    const two = try Cb.ask(c, w);
+    try present(c, w, 0x20);
+    try rig.roundtrip(c);
+    // Ten ticks of another app's frames later it still has none.
+    for (0..10) |_| {
+        const cb = try Cb.ask(other, ow);
+        try other.send(ow.surface, comptime op("wl_surface", .request, "commit"), &.{});
+        try rig.until(cb, Cb.done);
+    }
+    try rig.roundtrip(c);
+    try std.testing.expect(!two.done());
+    try v.ack(1);
+    try rig.until(two, Cb.done);
+    try std.testing.expectEqual(1, c.count(first, comptime op("wl_buffer", .event, "release")));
+    // Replaced again, unread, and two callbacks due: not held.
+    const three = try Cb.ask(c, w);
+    try present(c, w, 0x30);
+    const four = try Cb.ask(c, w);
+    try present(c, w, 0x40);
+    try rig.until(three, Cb.done);
+    try rig.until(four, Cb.done);
+    // The viewer goes with its reads: nothing is held after it.
+    const five = try Cb.ask(c, w);
+    try present(c, w, 0x50);
+    v.close();
+    try rig.until(five, Cb.done);
+}
