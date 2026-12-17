@@ -92,6 +92,13 @@
 //     still reach `resolve` on the same link. Then a page without
 //     resolveExternal on the same relay: the global is not offered and
 //     the client draws through wl_shm.
+// 11. session buffers (a session relay only, fixtures only, instead of 9
+//     and 10, whose relays are on the WebSocket): a relay of its own with
+//     `--link --buffers procfd --dmabuf virtgpu:@fake --external-buffers`
+//     shows a wl_shm, a GPU and an external client by reference; the
+//     viewer goes, the next one gets the three windows from the buffers
+//     the clients still have — the external one's, which draws no more,
+//     resolved again by its last id — and the other two go on drawing.
 //
 // Needs `zig build` (wlandr, wland-fixture, lib/wland.wasm). Own
 // XDG_RUNTIME_DIR, display name and port: it never touches a demo's session.
@@ -103,14 +110,17 @@
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { createServer, type Socket } from 'node:net';
+import { Duplex } from 'node:stream';
 import { fileURLToPath } from 'node:url';
-import type { ExternalRef, GpuRef } from '../lib/engine.ts';
+import { createStreamLink, type ByteStream, type ExternalRef, type GpuRef } from '../lib/engine.ts';
 import {
   createHeadless, EDGE_BOTTOM, EDGE_LEFT, EDGE_TOP, NO_SELECTION_BRIDGE, ROLE_POPUP, ROLE_SUBSURFACE,
   type ConfigureEvent, type DropFilesHook, type Headless, type HeadlessWindow, type RgbaImage,
 } from '../lib/headless.ts';
 import { xDisplayOf } from '../lib/index.ts';
 import { app, appHome, appSet, available, realApps, type AppRole, type AppSpec } from '../test/support/apps.ts';
+import { createProcfdSource } from '../test/support/handles-procfd.ts';
 import { parsePresentationShm, presentationChecks } from '../test/support/presentation-shm.ts';
 import { moveRequests, pointerEvents, touchEvents, touchLines } from '../test/support/touch-log.ts';
 
@@ -1298,7 +1308,7 @@ async function decorations() {
 async function gpu() {
   console.log('== a GPU client: dmabufs named as resources (--dmabuf virtgpu, test-only device) ==');
   if (realApps) return console.log('  skipped: fixtures only (virtgpu:@fake takes memfds, not a real GPU\'s dmabufs)');
-  if (RELAY.includes('session')) return console.log('  skipped: a session relay takes the copy backend only (no --dmabuf virtgpu yet)');
+  if (RELAY.includes('session')) return console.log('  skipped: a session relay takes GPU buffers with --link only (the session buffers phase)');
   const spec = need('dmabuf');
   if (!spec) return;
   // a relay of its own: the main one takes no dmabufs
@@ -1400,7 +1410,7 @@ async function gpu() {
 async function external() {
   console.log('== external buffers: ids the embedder resolves (--external-buffers) ==');
   if (realApps) return console.log('  skipped: fixtures only (wland\'s own protocol: no real app speaks it)');
-  if (RELAY.includes('session')) return console.log('  skipped: a session relay takes no --external-buffers');
+  if (RELAY.includes('session')) return console.log('  skipped: a session relay takes --external-buffers with --link only (the session buffers phase)');
   const features = spawnSync(RELAY[0], [...RELAY.slice(1), '--version'], { encoding: 'utf8' }).stdout ?? '';
   if (!/ external-buffers( |$)/m.test(features)) {
     return console.log('  skipped: this relay has no --external-buffers (WLAND_E2E_RELAY: an older build)');
@@ -1516,6 +1526,88 @@ async function external() {
   }
 }
 
+async function sessionBuffers() {
+  console.log('== session buffers: shared memory, GPU and external buffers outlive their viewer (--link) ==');
+  if (!RELAY.includes('session')) return console.log('  skipped: a passthrough relay (apps end with their link; --profile session keeps them)');
+  if (realApps) return console.log('  skipped: fixtures only (virtgpu:@fake, wland\'s own protocol)');
+  const features = spawnSync(RELAY[0], [...RELAY.slice(1), '--version'], { encoding: 'utf8' }).stdout ?? '';
+  if (!/ session-buffers( |$)/m.test(features)) {
+    return console.log('  skipped: this relay has no session-buffers (WLAND_E2E_RELAY: an older build)');
+  }
+  const frames = 12, display = 'wland-hl-sbuf', path = `${dir}/sbuf-link`;
+  const last = frames % 2 ? 0x1122334400000001n : 0x1122334400000002n; // the two ids in turn
+  const socks: Socket[] = [];
+  const server = createServer((sock) => { sock.on('error', () => {}); socks.push(sock); });
+  await new Promise<void>((r) => server.listen(path, r));
+  const relay2 = run(RELAY[0], [...RELAY.slice(1), '--link', `unix:${path}`, '--display', display, '--xwayland', 'off',
+    '--buffers', 'procfd', '--dmabuf', 'virtgpu:@fake', '--external-buffers']);
+  const errs: string[] = [];
+  const solid = (width: number, height: number, c: number[]) => {
+    const data = new Uint8Array(width * height * 4);
+    for (let i = 0; i < data.length; i += 4) data.set(c, i);
+    return { width, height, data };
+  };
+  // one viewer: the relay's next connection, with every resolver
+  const view = async () => {
+    await until(() => socks.length > 0 || !alive(relay2), 5000, 'the relay to dial');
+    const sock = socks.shift();
+    if (!sock) throw new Error('FAIL: the session buffers relay exited at startup');
+    const v = { hl: null as unknown as Headless, sock, synced: false, gpu: 0, ext: [] as bigint[], shm: 0, released: 0 };
+    const stream = { ...(Duplex.toWeb(sock) as unknown as ByteStream), close: () => sock.destroy() };
+    v.hl = await createHeadless({
+      link: createStreamLink(stream), width: 1200, height: 900, buffers: createProcfdSource(),
+      gpu: {
+        resolve(ref) { v.gpu++; return solid(ref.width, ref.height, [0x20, 0x80, 0x20, 0xff]); },
+        resolveExternal(ref) { v.ext.push(ref.id); return solid(ref.width, ref.height, [0xff, 0x40, 0x00, 0xff]); },
+        release() { v.released++; },
+      },
+      onEvent(ev) {
+        if (ev.type === 'synced') v.synced = true;
+        else if (ev.type === 'commit' && ev.format !== 'gpu') v.shm++;
+        else if (ev.type === 'error') errs.push(ev.detail);
+      },
+    });
+    await until(() => v.synced, 5000, 'the scene replay (synced)');
+    return v;
+  };
+  let v: Awaited<ReturnType<typeof view>> | null = null;
+  try {
+    v = await view();
+    check(v.hl.engine.externalBuffers() === true, 'Engine.externalBuffers(): offered on the session link');
+    const apps = [app('shm'), app('dmabuf'), app('external', ['--frames', String(frames)])]
+      .map((spec) => run(spec.cmd, spec.args, { ...spec.env, WAYLAND_DISPLAY: display }));
+    let out = '';
+    apps[2]!.stdout!.on('data', (c) => { out += c; });
+    const count = (what: string) => out.split('\n').filter((l) => l.startsWith(`external: ${what} id=`)).length;
+    await until(() => count('release') === frames - 1 && v!.gpu > 10 && v!.shm > 10, 10000, 'the three clients to draw');
+    await sleep(300);
+    check(v.hl.windows().length === 3 && apps.every(alive), 'three windows: wl_shm, GPU and external buffers');
+    check(count('commit') === frames && count('release') === frames - 1 && v.ext.length === frames && v.ext.at(-1) === last,
+      `${frames} external commits, each released once replaced: the last stays the window's (${count('release')} releases)`);
+    const pixels = (h: Headless) => h.windows().map((w) => colours(h.screenshot({ window: w }))).sort((a, b) => a - b);
+    check(pixels(v.hl)[2]! > 4, 'the wl_shm window has its pixels, read in place');
+    v.hl.dispose();
+    const gone = v;
+    v = null;
+    await sleep(1000); // no viewer at all for a while
+    check(apps.every(alive) && gone.released === gone.gpu + gone.ext.length, `the clients outlive the viewer; its images were all released (${gone.released})`);
+    v = await view();
+    await until(() => v!.gpu > 10 && v!.shm > 10, 10000, 'the next viewer to be drawn to');
+    check(v.hl.windows().length === 3 && pixels(v.hl)[2]! > 4, 'the next viewer has the three windows, and the two that draw go on');
+    check(v.ext.length === 1 && v.ext[0] === last && count('commit') === frames,
+      `the idle one's last buffer was resolved again (0x${v.ext[0]?.toString(16)}), with no commit of the client's`);
+    for (const p of apps) await stop(p);
+    await until(() => v!.hl.windows().length === 0, 5000, 'the windows to go');
+    check(errs.length === 0, `no engine error events ${errs.join('; ')}`);
+  } finally {
+    v?.hl.dispose();
+    relay2.kill('SIGTERM');
+    await until(() => !alive(relay2), 3000, 'the session buffers relay to exit').catch(() => {});
+    server.close();
+    for (const sock of socks) sock.destroy();
+  }
+}
+
 let code = 0;
 try {
   // the WS link connects once: the relay must be listening first
@@ -1544,6 +1636,7 @@ try {
   await decorations();
   await gpu();
   await external();
+  await sessionBuffers();
   check(errors.length === 0, `no engine error events ${errors.join('; ')}`);
   console.log('HEADLESS-E2E PASS');
 } catch (e) {
